@@ -27,12 +27,18 @@
 #include "Gameplay/sithPlayer.h"
 #include "World/sithSector.h"
 #include "World/sithWorld.h"
+#include "World/sithArchLighting.h"
+#include "World/sithLeiaLighting.h"
 #include "World/sithExplosion.h"
 #include "Main/Main.h"
 #include "Dw/dwLaser.h"
 #include "Platform/std3D.h"
 #include "Primitives/rdMath.h"
 #include "stdPlatform.h"
+
+#ifdef JKM_LIGHTING
+#include "Engine/sithRenderArchLighting.h" // Added: scoped ARCH lighting binding helpers
+#endif
 
 #if defined(TARGET_TWL)
 #include <nds.h>
@@ -249,11 +255,22 @@ void sithRender_Close()
     //rdThing_Free(lightDebugThing);
 
     sithRenderSky_Close();
+#ifdef JKM_LIGHTING
+    sithRender_FreeArchLightingBuffers(); // Added: release overflow ARCH lighting buffers
+#endif
+#ifdef SITHRENDER_LEIA_LIGHTING
+    sithLeiaLighting_Free(NULL);
+#endif
 }
 
 void sithRender_Shutdown()
 {
-    ;
+#ifdef JKM_LIGHTING
+    sithRender_FreeArchLightingBuffers(); // Added: release overflow ARCH lighting buffers
+#endif
+#ifdef SITHRENDER_LEIA_LIGHTING
+    sithLeiaLighting_Free(NULL);
+#endif
 }
 
 void sithRender_SetRenderFlags(int flags)
@@ -1677,6 +1694,10 @@ rdClipFrustum sithRender_absoluteMaxFrustum = {
 #endif
 
 // MOTS altered
+#ifdef JKM_LIGHTING
+
+#endif
+
 void sithRender_RenderSectors()
 {
     rdVector2 *vertices_uvs; // edx
@@ -1746,9 +1767,7 @@ void sithRender_RenderSectors()
     if (LIKELY(rdroid_curAcceleration))
     {
         rdSetZBufferMethod(RD_ZBUFFER_READ_WRITE);
-        if (sithRender_renderflags & 0x80) {
-            rdSetVertexColorMode(1);
-        }
+        rdSetVertexColorMode((sithRender_renderflags & 0x80) != 0); // Added: explicitly set mono/RGB mode
     }
     else
     {
@@ -2468,53 +2487,13 @@ LABEL_150:
             else
                 i->renderData.curLightMode = i->renderData.desiredLightMode;
 
-            // MOTS added
 #ifdef JKM_LIGHTING
-            if ((i->archlightIdx != -1) && ((i->renderData).type == RD_THING_MODEL3)) {
-                rdModel3* iVar22 = i->renderData.model3;
-                for (int k = 0; k < 4; k++) {
-                    for (int j = 0; j < iVar22->aGeos[k].numMeshes; j++) 
-                    {
-                        if (rdGetVertexColorMode() == 0) {
-                            iVar22->aGeos[k].aMeshes[j].vertices_unk = iVar22->aGeos[k].aMeshes[j].vertices_i;
-                            iVar22->aGeos[k].aMeshes[j].vertices_i = sithWorld_g_pCurrentWorld->aArchlights[i->archlightIdx].aMeshes[j].aMono;
-                        }
-                        else {
-                            iVar22->aGeos[k].aMeshes[j].paRedIntensities = sithWorld_g_pCurrentWorld->aArchlights[i->archlightIdx].aMeshes[j].aRed;
-                            iVar22->aGeos[k].aMeshes[j].paGreenIntensities = sithWorld_g_pCurrentWorld->aArchlights[i->archlightIdx].aMeshes[j].aGreen;
-                            iVar22->aGeos[k].aMeshes[j].paBlueIntensities = sithWorld_g_pCurrentWorld->aArchlights[i->archlightIdx].aMeshes[j].aBlue;
-                        }
-                    }
-                }
-            }
-            if ((i->archlightIdx == -1) && (rdGetVertexColorMode() == 1)) {
-                rdModel3* iVar13 = i->renderData.model3;
-                for (int k = 0; k < 4; k++) {
-                    for (int j = 0; j < iVar13->aGeos[k].numMeshes; j++) 
-                    {
-                        iVar13->aGeos[k].aMeshes[j].paRedIntensities = iVar13->aGeos[k].aMeshes[j].vertices_i;
-                        iVar13->aGeos[k].aMeshes[j].paGreenIntensities = iVar13->aGeos[k].aMeshes[j].vertices_i;
-                        iVar13->aGeos[k].aMeshes[j].paBlueIntensities = iVar13->aGeos[k].aMeshes[j].vertices_i;
-                    }
-                }
-            }
-#endif // JKM_LIGHTING
-
-            if ( sithRender_RenderThing(i) )
-                ++sithRender_geoThingsDrawn;
-
-            // MOTS added
-#ifdef JKM_LIGHTING
-            if (((i->archlightIdx != -1) && (i->renderData.type == RD_THING_MODEL3)) && (rdGetVertexColorMode() == 0)) {
-                rdModel3* iVar14 = i->renderData.model3;
-                for (int k = 0; k < 4; k++) {
-                    for (int j = 0; j < iVar14->aGeos[k].numMeshes; j++) 
-                    {
-                        iVar14->aGeos[k].aMeshes[j].vertices_i = iVar14->aGeos[k].aMeshes[j].vertices_unk;
-                    }
-                }
-            }
+            // Added: bind and restore ARCH RGB/mono lighting pointers around draw
+            if (sithRender_DrawLevelGeometryThing(i))
+#else
+            if (sithRender_RenderThing(i))
 #endif
+                ++sithRender_geoThingsDrawn;
         }
 
         ++sithRender_numRenderedSectors;
@@ -2723,6 +2702,10 @@ void sithRender_RenderThings()
 
     // MoTS added
     SithThing* lastDrawn = NULL;
+#ifdef SITHRENDER_LEIA_LIGHTING
+    SithSector* lastDrawnSector = NULL;
+    flex_t lastDrawnAmbient = (flex_t)0.0;
+#endif
     if (sithRender_008d1668) {
         rdSetCullFlags(0);
     }
@@ -2734,6 +2717,9 @@ void sithRender_RenderThings()
     for ( i = 0; i < sithRender_numThingSectors; i++ )
     {
         v1 = sithRender_aThingSectors[i];
+#ifdef SITHRENDER_LEIA_LIGHTING
+        int bHasSectorLeia = !sithRender_lightingIRMode && sithLeiaLighting_HasSectorLights(v1);
+#endif
         if ( sithRender_lightingIRMode )
         {
             a2 = sithRender_f_831990;
@@ -2769,15 +2755,34 @@ void sithRender_RenderThings()
                 {
                     // Allow aThings to peek their light around corners w/o screwing with frustums
 #ifdef QOL_IMPROVEMENTS
+                    // Added: sample baked 3DO floor lighting or unbaked LEIA static point lights for non-architecture things
+                    flex_t thingAmbient = a2;
+#ifdef SITHRENDER_LEIA_LIGHTING
+                    if (bHasSectorLeia)
+                    {
+                        flex_t baseExtra = stdMath_Clamp(v1->extraLight + sithRender_008d4098, 0.0, 1.0);
+                        if (thingIter->renderData.type == RD_THING_MODEL3)
+                            thingAmbient = baseExtra;
+                        else
+                            thingAmbient = stdMath_Clamp(baseExtra + sithLeiaLighting_EvalPointMono(v1, &thingIter->position), 0.0, 1.0);
+                    }
+                    else
+#endif
+                    {
+#ifdef SITHRENDER_ARCH_LIGHT_SAMPLING
+                        if (!sithRender_lightingIRMode)
+                            thingAmbient = sithArchLighting_ThingAmbient(thingIter, a2);
+#endif
+                    }
                     if ( (thingIter->flags & SITH_TF_EMITLIGHT) != 0
                       && thingIter->light > 0.0
-                      && a2 <= stdMath_Clamp(thingIter->light, 0.0, 1.0) )
+                      && thingAmbient <= stdMath_Clamp(thingIter->light, 0.0, 1.0) )
                     {
                         rdCamera_SetAmbientLight(rdCamera_g_pCurCamera, stdMath_Clamp(thingIter->light, 0.0, 1.0));
                     }
                     else
                     {
-                        rdCamera_SetAmbientLight(rdCamera_g_pCurCamera, a2);
+                        rdCamera_SetAmbientLight(rdCamera_g_pCurCamera, thingAmbient);
                     }
 
                     if (!v1->pClipFrustum) {
@@ -2934,7 +2939,12 @@ void sithRender_RenderThings()
 #endif
 
                     lightMode = thingIter->renderData.desiredLightMode;
+#ifdef SITHRENDER_LEIA_LIGHTING
+                    flex_t fullLitCheck = (bHasSectorLeia && thingIter->renderData.type == RD_THING_MODEL3) ? thingAmbient : a2;
+                    if ( fullLitCheck >= 1.0 )
+#else
                     if ( a2 >= 1.0 )
+#endif
                     {
                         if ( v16 )
                         {
@@ -2959,11 +2969,24 @@ void sithRender_RenderThings()
                     thingIter->renderData.curLightMode = lightMode;
                     if (thingIter->flags & SITH_TF_80000000) {
                         lastDrawn = thingIter;
+#ifdef SITHRENDER_LEIA_LIGHTING
+                        lastDrawnSector = v1;
+                        lastDrawnAmbient = thingAmbient;
+#endif
                         continue;
                     }
 
+#ifdef SITHRENDER_LEIA_LIGHTING
+                    int bBindLeiaThing = (bHasSectorLeia && thingIter->renderData.type == RD_THING_MODEL3);
+                    if (bBindLeiaThing)
+                        sithLeiaLighting_BeginDraw(v1, &thingIter->position, yval < (flex_d_t)1.8 ? 1 : 0);
+#endif
                     if (sithRender_RenderThing(thingIter) ) // MOTS added: flag check
                         ++sithRender_nongeoThingsDrawn;
+#ifdef SITHRENDER_LEIA_LIGHTING
+                    if (bBindLeiaThing)
+                        sithLeiaLighting_EndDraw();
+#endif
                 }
             }
         }
@@ -2977,9 +3000,23 @@ void sithRender_RenderThings()
     // MoTS added
     if (lastDrawn) 
     {
+#ifdef SITHRENDER_LEIA_LIGHTING
+        int bBindLastLeia = (lastDrawnSector && !sithRender_lightingIRMode &&
+                             sithLeiaLighting_HasSectorLights(lastDrawnSector) &&
+                             lastDrawn->renderData.type == RD_THING_MODEL3);
+        if (bBindLastLeia)
+        {
+            rdCamera_SetAmbientLight(rdCamera_g_pCurCamera, lastDrawnAmbient);
+            sithLeiaLighting_BeginDraw(lastDrawnSector, &lastDrawn->position, 1);
+        }
+#endif
         if (sithRender_RenderThing(lastDrawn)) {
             ++sithRender_nongeoThingsDrawn;
         }
+#ifdef SITHRENDER_LEIA_LIGHTING
+        if (bBindLastLeia)
+            sithLeiaLighting_EndDraw();
+#endif
     }
 
     // DSi doesn't really have Z buffer options, so just batch everything
@@ -3093,6 +3130,12 @@ void sithRender_RenderAlphaAdjoins()
     rdSetOcclusionMethod(0);
     rdSetSortingMethod(2);
 
+    // Added: restore explicit RGB/mono mode and world arrays for deferred alpha adjoins
+    rdSetVertexColorMode(rdroid_curAcceleration && (sithRender_renderflags & 0x80));
+    sithRender_faceView.aVertices = sithWorld_g_pCurrentWorld->aTransformedVertices;
+    sithRender_faceView.aTexVerticies = sithWorld_g_pCurrentWorld->aTexVerticies;
+    sithRender_faceView.paDynamicLight = sithWorld_g_pCurrentWorld->aVertDynamicLights;
+
     for (int i = 0; i < sithRender_numAlphaAdjoins; i++)
     {
         v0 = sithRender_aAlphaAdjoins[i];
@@ -3200,10 +3243,31 @@ void sithRender_RenderAlphaAdjoins()
             v9->geometryMode = RD_GEOMETRY_SOLID;
         }
 
+#ifdef JKM_LIGHTING
+        // Added: clip deferred alpha adjoins with RGB lighting when RGB mode is active
+        if (rdGetVertexColorMode() == 1) {
+            flex_t* mono = v0->surfaceInfo.intensities;
+            uint32_t count = sithRender_faceView.numVertices;
+            sithRender_faceView.paRedIntensities = (v0->flags & SITH_SURFACE_1000000) ? mono + count : mono;
+            sithRender_faceView.paGreenIntensities = (v0->flags & SITH_SURFACE_1000000) ? mono + count * 2 : mono;
+            sithRender_faceView.paBlueIntensities = (v0->flags & SITH_SURFACE_1000000) ? mono + count * 3 : mono;
+            meshinfo_out.paRedIntensities = v9->paRedIntensities;
+            meshinfo_out.paGreenIntensities = v9->paGreenIntensities;
+            meshinfo_out.paBlueIntensities = v9->paBlueIntensities;
+            // The model NoClipFaceRGB indexes static light by global vertex,
+            // whereas world surfaces store light by local corner. Use the
+            // world clipper in both sphere cases, as the opaque pass does.
+            rdPrimit3_ClipFaceRGBLevel(pSurfaceFrustum, v9->geometryMode,
+                v9->lightingMode, v9->textureMode, &sithRender_faceView,
+                &meshinfo_out, &v0->surfaceInfo.face.texVertOffset);
+        }
+        else
+#endif
+        {
 #ifdef SITHRENDER_SPHERE_TEST_SURFACES
         if (clipResult != SPHERE_FULLY_INSIDE) {
 #endif
-        rdPrimit3_ClipFace(pSurfaceFrustum, 
+        rdPrimit3_ClipFace(pSurfaceFrustum,
             v9->geometryMode, 
             v9->lightingMode, 
             v9->textureMode, 
@@ -3221,6 +3285,7 @@ void sithRender_RenderAlphaAdjoins()
                 &v0->surfaceInfo.face.texVertOffset);
         }
 #endif
+        }
         
         if ( meshinfo_out.numVertices < 3u )
         {
@@ -3245,7 +3310,7 @@ void sithRender_RenderAlphaAdjoins()
                     v9->lightingMode = RD_LIGHTMODE_NOTLIT;
                 }
             }
-            else if ( v9->lightingMode == RD_LIGHTMODE_GOURAUD)
+            else if ( rdGetVertexColorMode() == 0 && v9->lightingMode == RD_LIGHTMODE_GOURAUD) // Added: skip mono flat-collapse in RGB mode
             {
                 v20 = v9->vertexIntensities;
                 v21 = 1;
@@ -3346,5 +3411,4 @@ void sithRender_WorldFlash(flex_t arg1,flex_t arg2)
     sithRender_008d409c = arg2;
   }
 }
-
 

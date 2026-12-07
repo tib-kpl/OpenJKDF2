@@ -20,6 +20,17 @@
 
 extern int Window_xSize;
 extern int Window_ySize;
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern int Window_bRenderProbe;
+#ifdef __cplusplus
+}
+#endif
+void Window_RenderProbeApplySettings(void);
+void Window_RenderProbeGameplayFrame(void);
+#endif
 
 int Window_AddMsgHandler(WindowHandler_t a1);
 int Window_RemoveMsgHandler(WindowHandler_t a1);
@@ -37,14 +48,37 @@ void Window_GetDrawHandlers(WindowDrawHandler_t *a1, WindowDrawHandler_t *a2);
 // Added
 int Window_DefaultHandler(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam, void* unused);
 
+enum WindowFullscreenMode_e {
+    WINDOW_MODE_WINDOWED = 0,
+    WINDOW_MODE_BORDERLESS = 1,
+    WINDOW_MODE_FULLSCREEN = 2,
+};
+
+typedef struct WindowDisplayMode {
+    int w;
+    int h;
+    int hz;
+} WindowDisplayMode;
+
 extern int Window_isHiDpi;
 extern int Window_isFullscreen;
+extern int Window_fullscreenMode;
+extern int Window_resW;
+extern int Window_resH;
+extern int Window_resHz;
+extern int Window_rMode;
+extern int Window_rWidth;
+extern int Window_rHeight;
 void Window_SetHiDpi(int val);
 void Window_SetFullscreen(int val);
+void Window_SetFullscreenMode(int mode);
+void Window_SetResolution(int w, int h, int hz);
+void Window_ApplyVideoCvars(void);
+void Window_GetMenuBufferSize(int bGameplay, uint32_t* outW, uint32_t* outH);
+void Window_GetWindowSizePoints(int* outW, int* outH);
+int Window_EnumDisplayModes(WindowDisplayMode* outModes, int maxModes, int includeHz);
 
 
-extern int Window_screenXSize;
-extern int Window_screenYsSize;
 extern int Window_lastXRel;
 extern int Window_lastYRel;
 extern int Window_lastSampleMs;

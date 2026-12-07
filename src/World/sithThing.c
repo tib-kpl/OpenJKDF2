@@ -24,6 +24,7 @@
 #include "World/sithSoundClass.h"
 #include "Engine/sithAnimClass.h"
 #include "World/sithModel.h"
+#include "Primitives/rdModel3.h"
 #include "World/sithSprite.h"
 #include "Main/sithMain.h"
 #include "Engine/sithCamera.h"
@@ -1022,6 +1023,7 @@ int sithThing_SetThingModel(SithThing* pThing, rdModel3 *pModel)
     rdThing_NewEntry(v2, pThing);
     rdThing_SetModel3(v2, pModel);
     pThing->renderData.puppet = v4;
+    rdModel3_PreloadMaterials(pModel); // Added: preload model materials into GPU texture cache
 
     // MOTS added
     if (Main_bMotsCompat)
@@ -1580,14 +1582,15 @@ int sithThing_ReadStaticThingsListText(SithWorld *pWorld, int bSkip)
             if ( v23 >= 0 && v23 < sithWorld_g_pCurrentWorld->numSectors )
             {
                 v24 = &sithWorld_g_pCurrentWorld->aSectors[v23];
+                sithThing_SetThingBasedOn(v21, v22);
+#ifdef JKM_LIGHTING
+                // Added: apply positional ARCH index after template inheritance
                 if ( stdConffile_g_entry.numArgs >= 11 && (stdConffile_g_entry.aArgs[10].key == stdConffile_g_entry.aArgs[10].value)) // MOTS added (w/o comparison)
                 {
-                    // && (!stdConffile_g_entry.aArgs[10].key || strlen(stdConffile_g_entry.aArgs[10].key) == 0)
                     v23 = _atoi(stdConffile_g_entry.aArgs[10].value);
                     v21->archlightIdx = v23;
-                    //printf("%p %p %x\n", , v21->archlightIdx);
                 }
-                sithThing_SetThingBasedOn(v21, v22);
+#endif
                 sithThing_SetPositionAndOrient(v21, &pos, &a);
                 sithThing_EnterSector(v21, v24, 1, 1);
                 sithThing_Initialize(v21);

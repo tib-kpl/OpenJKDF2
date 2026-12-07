@@ -1,4 +1,5 @@
 #include "jkGame.h"
+#include "Main/stdCapture.h"
 
 #include "General/stdPalEffects.h"
 #include "Main/sithMain.h"
@@ -10,6 +11,7 @@
 #include "World/jkPlayer.h"
 #include "World/sithSector.h"
 #include "Win95/Video.h"
+#include "Win95/Window.h"
 #include "Win95/stdComm.h"
 #include "Platform/std3D.h"
 #include "Win95/stdDisplay.h"
@@ -75,8 +77,10 @@ void jkGame_ScreensizeIncrease()
 #ifndef LINUX_TMP
         sithCamera_Close();
         rdCanvas_Free(Video_pCanvas);
+        Video_pCanvas = NULL;
 #ifdef SDL2_RENDER
         rdCanvas_Free(Video_pCanvasOverlayMap);
+        Video_pCanvasOverlayMap = NULL;
 #endif
         ++Video_modeStruct.viewSizeIdx;
         Video_camera_related();
@@ -102,8 +106,10 @@ void jkGame_ScreensizeDecrease()
 #ifndef LINUX_TMP
         sithCamera_Close();
         rdCanvas_Free(Video_pCanvas);
+        Video_pCanvas = NULL;
 #ifdef SDL2_RENDER
         rdCanvas_Free(Video_pCanvasOverlayMap);
+        Video_pCanvasOverlayMap = NULL;
 #endif
         --Video_modeStruct.viewSizeIdx;
         Video_camera_related();
@@ -209,6 +215,8 @@ int jkGame_Update()
     tVBuffer* rdsw_pWorldBuf = NULL;
     tVBuffer* rdsw_pSavedVBuf = NULL;
     tVBuffer* rdsw_pRenderBuf = NULL;
+    rdCanvas rdsw_savedCanvas;
+    int rdsw_bSavedCanvas = 0;
     // On a hardware->software transition, free the material GL textures the hardware path uploaded:
     // the software rasterizer samples texels from the system-RAM SDL surfaces and never touches VRAM,
     // so those textures are dead weight while SW is active. They re-upload lazily (texture_loaded is
@@ -227,8 +235,25 @@ int jkGame_Update()
         rdsw_pRenderBuf = rdsw_pWorldBuf;
         if (rdsw_pWorldBuf && Video_pCanvas)
         {
+            rdsw_savedCanvas = *Video_pCanvas;
+            rdsw_bSavedCanvas = 1;
             rdsw_pSavedVBuf = Video_pCanvas->pVBuffer;
-            Video_pCanvas->pVBuffer = rdsw_pWorldBuf;
+            if ((Video_pCanvas->bIdk & 1) && rdsw_pSavedVBuf && rdsw_pSavedVBuf->format.width > 0 && rdsw_pSavedVBuf->format.height > 0)
+            {
+                int srcW = (int)rdsw_pSavedVBuf->format.width;
+                int srcH = (int)rdsw_pSavedVBuf->format.height;
+                int dstW = (int)rdsw_pWorldBuf->format.width;
+                int dstH = (int)rdsw_pWorldBuf->format.height;
+                int swX0 = (Video_pCanvas->xStart * dstW) / srcW;
+                int swY0 = (Video_pCanvas->yStart * dstH) / srcH;
+                int swX1 = ((Video_pCanvas->widthMinusOne + 1) * dstW) / srcW - 1;
+                int swY1 = ((Video_pCanvas->heightMinusOne + 1) * dstH) / srcH - 1;
+                rdCanvas_NewEntry(Video_pCanvas, Video_pCanvas->bIdk, rdsw_pWorldBuf, Video_pCanvas->d3d_vbuf, swX0, swY0, swX1, swY1, Video_pCanvas->field_14);
+            }
+            else
+            {
+                rdCanvas_NewEntry(Video_pCanvas, 0, rdsw_pWorldBuf, Video_pCanvas->d3d_vbuf, 0, 0, 0, 0, Video_pCanvas->field_14);
+            }
             // Clear to fill color (index 0) so untouched pixels present transparent (menu shader
             // discards index 0), matching the per-frame Video_pMenuBuffer fill for the world.
             stdDisplay_VBufferLock(rdsw_pWorldBuf);
@@ -274,13 +299,19 @@ int jkGame_Update()
     // renders through the software path into the menu buffer, exactly as the original did (JK ran
     // the whole frame in software). DrawPov itself calls std3D_ClearZBuffer + RD_ZBUFFER_READ_WRITE
     // (which now also clears the software depth buffer), so the weapon draws in front of the world.
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (!stdCapture_IsActive()) // Added: omit POV weapon during capture
+#endif
     jkPlayer_DrawPov();
     if (rdsw_bActive)
     {
         if (rdsw_pWorldBuf && Video_pCanvas)
         {
             stdDisplay_VBufferUnlock(rdsw_pWorldBuf);
-            Video_pCanvas->pVBuffer = rdsw_pSavedVBuf;   // restore the menu-buffer canvas for the HUD
+            if (rdsw_bSavedCanvas)
+                *Video_pCanvas = rdsw_savedCanvas;
+            else
+                Video_pCanvas->pVBuffer = rdsw_pSavedVBuf; // restore the menu-buffer canvas for the HUD
             Video_swWorldPresentPending = 1;             // world rendered this frame → present it
         }
         else
@@ -290,6 +321,9 @@ int jkGame_Update()
         rdroid_curAcceleration = rdsw_savedAccel;
     }
 #else
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (!stdCapture_IsActive()) // Added: omit POV weapon during capture
+#endif
     jkPlayer_DrawPov();
 #endif
     jkGame_Update_DrawPov = stdPlatform_GetTimeMsec();
@@ -409,6 +443,9 @@ int jkGame_Update()
 #endif
 #if defined(SDL2_RENDER) || defined(TARGET_RETRO_HOMEBREW)
     std3D_DrawMenu();
+#ifdef STD3D_SUPPORTS_CAPTURE
+    Window_RenderProbeGameplayFrame(); // Added: capture render probe frame
+#endif
     rdFinishFrame();
 #endif
 

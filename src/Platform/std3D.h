@@ -128,6 +128,9 @@ void std3D_PurgeBitmapRefs(stdBitmap *pBitmap);
 void std3D_PurgeSurfaceRefs(rdDDrawSurface *texture);
 void std3D_UpdateSettings();
 void std3D_Screenshot(const char* pFpath);
+#ifdef STD3D_SUPPORTS_CAPTURE
+int std3D_CaptureInspectionFrame(void);
+#endif
 #ifdef RDRASTER_SOFTWARE_RENDERER
 void std3D_ScreenshotWindow(const char* pFpath);
 #endif
@@ -140,9 +143,35 @@ void std3D_DrawUIClearedRect(uint8_t palIdx, rdRect* dstRect);
 void std3D_DrawUIClearedRectRGBA(uint8_t color_r, uint8_t color_g, uint8_t color_b, uint8_t color_a, rdRect* dstRect);
 int std3D_IsReady();
 
+// Added: Runtime capability query for std3D backends
+typedef struct std3DCaps
+{
+    int bHasOffscreenFbo;   // Supports offscreen 3D rdCanvas FBO sub-targets (e.g. character preview)
+    int bHasShaderPalette;  // Supports GPU shader 8-bit palette lookup
+    int bHasRgbaTextures;   // Supports full RGBA8 UI/HD bitmap textures
+    int bHasReadback;       // Supports window/framebuffer RGB readback (screenshots, probes)
+    int maxTexSize;         // Backend maximum texture dimension
+} std3DCaps;
+
+const std3DCaps* std3D_GetCaps(void);
+
+// Added: VBuffer GPU surface sync/release hooks
+uint32_t std3D_SyncVBuffer(tVBuffer* pVBuf);
+void std3D_ReleaseVBuffer(tVBuffer* pVBuf);
+
+// Added: Offscreen 3D rdCanvas / tVBuffer compositing hooks
+int std3D_HasOffscreenCanvas(void);
+void std3D_SetOffscreenCanvas(rdCanvas* pCanvas);
+void std3D_RecordVBufferComposite(tVBuffer* pDst, tVBuffer* pSrc, int dstX, int dstY, const rdRect* pSrcRect);
+void std3D_InvalidateVBufferComposite(tVBuffer* pDst, const rdRect* pOverwriteRect);
+
+// Added: Upload/cache optional RGBA8 PNG attachment on stdBitmap
+#ifdef STD3D_SUPPORTS_HD_ASSETS
+uint32_t std3D_EnsureBitmapPngLoaded(stdBitmap* pBmp);
+#endif
+
 #ifdef __cplusplus
 }
 #endif
-
 
 #endif // _STD3D_H

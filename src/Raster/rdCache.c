@@ -10,13 +10,14 @@
 #include "World/jkPlayer.h"
 
 #include <math.h>
+#include <stdint.h>
 
 #define RD_PROC_FLAG_SABER_RGB 0x40000000u
 #define RD_TRI_FLAG_SABER_RGB  0x40000
 
 #ifdef RDCACHE_RENDER_LINES
 static int rdCache_totalLines = 0;
-static rdLine rdCache_aHWLines[1024];
+static rdLine rdCache_aHWLines[RDCACHE_MAX_TRIS];
 #endif // RDCACHE_RENDER_LINES
 
 #ifdef JKM_LIGHTING
@@ -34,33 +35,84 @@ static int rdCache_totalNormalNGons = 0;
 static int rdCache_totalSolidNGons = 0;
 #endif // RDCACHE_RENDER_NGONS
 
+// Added: track promoted offscreen sub-canvas passes and balanced std3D scene brackets
+static int rdCache_bPromotedOffscreen = 0;
+static int rdCache_bSceneStarted = 0;
+
 int rdCache_Startup()
 {
+    rdCache_bPromotedOffscreen = 0;
+    rdCache_bSceneStarted = 0;
     return 1;
 }
 
 void rdCache_AdvanceFrame()
 {
+    rdCanvas* pCanvas = rdCamera_g_pCurCamera ? rdCamera_g_pCurCamera->pCanvas : NULL;
+    rdCache_bPromotedOffscreen = 0;
+    rdCache_bSceneStarted = 0;
+
 #if defined(SDL2_RENDER)
-    rdroid_curAcceleration = 1;
+    // Added: promote full-screen gameplay directly; for rdOpen(0) sub-canvases (e.g. character preview),
+    // promote to offscreen 3D only when hardware acceleration is active and the backend supports FBO sub-targets.
+    if (jkGame_isDDraw)
+    {
+        rdroid_curAcceleration = 1;
+    }
+    else if (rdroid_curAcceleration <= 0
+#ifdef RDRASTER_SOFTWARE_RENDERER
+             && !rdroid_bSoftwareRenderer
+#endif
+             && !Main_bDroidWorks
+             && std3D_GetCaps()->bHasOffscreenFbo
+             && pCanvas
+             && pCanvas->pVBuffer
+             && pCanvas->pVBuffer != &Video_menuBuffer
+             && pCanvas->d3d_vbuf != NULL)
+    {
+        rdroid_curAcceleration = 1;
+        rdCache_bPromotedOffscreen = 1;
+        std3D_SetOffscreenCanvas(pCanvas);
+    }
 #endif
 
 #if defined(TARGET_RETRO_HOMEBREW)
     rdCache_dword_865258 = 16;
+    if (jkGame_isDDraw)
+        rdroid_curAcceleration = 1;
 #endif
 
-#if !defined(SDL2_RENDER) && !defined(TARGET_RETRO_HOMEBREW)
     if ( rdroid_curAcceleration > 0 )
-#endif
+    {
         std3D_StartScene();
+        rdCache_bSceneStarted = 1;
+    }
+    else if (pCanvas && pCanvas->pVBuffer)
+    {
+#ifdef NO_JK_MMAP
+        pCanvas->pVBuffer->usageFlags &= ~STDVBUFFER_USAGE_OFFSCREEN_3D;
+#endif
+#ifdef RDRASTER_SW_ZBUFFER
+        if (pCanvas->d3d_vbuf != NULL)
+            rdZRaster_BeginFrame(pCanvas->pVBuffer);
+#endif
+    }
 }
 
 void rdCache_FinishFrame()
 {
-#if !defined(SDL2_RENDER) && !defined(TARGET_RETRO_HOMEBREW)
-    if ( rdroid_curAcceleration > 0 )
-#endif
+    if ( rdCache_bSceneStarted )
+    {
         std3D_EndScene();
+        rdCache_bSceneStarted = 0;
+    }
+
+    if ( rdCache_bPromotedOffscreen )
+    {
+        std3D_SetOffscreenCanvas(NULL);
+        rdroid_curAcceleration = 0;
+        rdCache_bPromotedOffscreen = 0;
+    }
 }
 
 void rdCache_Reset()
@@ -137,10 +189,9 @@ void rdCache_Flush()
     }
 #ifdef RDRASTER_SOFTWARE_RENDERER
     // Software (CPU) rasterizer path (rdZRaster, or rdActive/rdAFRaster when SW_ZBUFFER is off).
-    // Taken only when the runtime r_softwareRenderer cvar is on (which is also what puts the renderer
-    // in the non-accelerated mode via the jkGame_Update bracket) — the cvar makes it authoritative so
-    // an incidental acceleration<=0 elsewhere never runs the half-set-up SW path.
-    if ( rdroid_curAcceleration <= 0 && rdroid_bSoftwareRenderer )
+    // Taken when acceleration is off for the active pass (either via r_softwareRenderer in gameplay,
+    // DroidWorks software 3D views, or rdOpen(0) sub-canvases on backends without FBO offscreen targets).
+    if ( rdroid_curAcceleration <= 0 && (rdroid_bSoftwareRenderer || !jkGame_isDDraw || Main_bDroidWorks) )
     {
 #ifdef RDRASTER_SW_ZBUFFER
         // Perspective-correct, z-buffered per-face path (rdZRaster): draw each cached face
@@ -809,6 +860,7 @@ int rdCache_SendFaceListToHardware()
                     green = 255;
                     vertex_r = 255;
 #ifdef SDL2_RENDER
+                    // Added: compute luminance lightLevel for RGB vertices
                     rdCache_aHWVertices[rdCache_totalVerts].lightLevel = 1.0;
 #endif
 
@@ -1065,13 +1117,14 @@ solid_tri:
                 do
                 {
                     v73 = stdMath_Clamp(stdMath_Clamp(*iterRedIntense + active_6c->extralight, 0.0, 1.0), v148, 1.0);
-                    *iterRedIntense = v73 * 63.0;
+                    // Added: keep RGB channels normalized (0..1) until byte encoding
+                    *iterRedIntense = v73;
 
                     v73 = stdMath_Clamp(stdMath_Clamp(*iterGreenIntense + active_6c->extralight, 0.0, 1.0), v148, 1.0);
-                    *iterGreenIntense = v73 * 63.0;
+                    *iterGreenIntense = v73;
 
                     v73 = stdMath_Clamp(stdMath_Clamp(*iterBlueIntense + active_6c->extralight, 0.0, 1.0), v148, 1.0);
-                    *iterBlueIntense = v73 * 63.0;
+                    *iterBlueIntense = v73;
 
                     ++iterRedIntense;
                     ++iterGreenIntense;
@@ -1198,6 +1251,7 @@ LABEL_232:
                     else
                         v92 = active_6c->light_level_static;
 #ifdef SDL2_RENDER
+                    // Added: compute luminance lightLevel for RGB vertices
                     rdCache_aHWVertices[rdCache_totalVerts].lightLevel = v92 / 255.0;
 #endif
 #ifdef TARGET_TWL
@@ -1221,8 +1275,16 @@ LABEL_232:
                     flex_d_t intBlue = active_6c->paBlueIntensities[vtx_idx] * 255.0 - 0.5;
 
                     intRed += (flex_t)v91->colors[baseLight].r; // FLEXTODO
-                    intGreen += (flex_t)v91->colors[baseLight].g; // FLEXTODO
-                    intBlue += (flex_t)v91->colors[baseLight].b; // FLEXTODO
+                    intGreen += (flex_t)v91->colors[baseLight].g;
+                    intBlue += (flex_t)v91->colors[baseLight].b;
+
+#ifdef SDL2_RENDER
+                    // Added: compute luminance lightLevel for RGB vertices
+                    rdCache_aHWVertices[rdCache_totalVerts].lightLevel =
+                        0.2126 * active_6c->paRedIntensities[vtx_idx]
+                        + 0.7152 * active_6c->paGreenIntensities[vtx_idx]
+                        + 0.0722 * active_6c->paBlueIntensities[vtx_idx];
+#endif
 
                     v94 = (uint8_t)stdMath_Clamp(intGreen, 0.0, 255.0);
                     v95 = (uint8_t)stdMath_Clamp(intBlue, 0.0, 255.0);
@@ -1382,6 +1444,121 @@ void rdCache_ResetRenderList()
 #endif
 }
 
+#ifndef RDCACHE_RENDER_NGONS
+// Added: sort by translucency, 16-bit flag, texture pointer (safe 64-bit cmp), and flags
+static inline int rdCache_TriCmp(const rdTri *a, const rdTri *b)
+{
+    // Added: sort translucent ngons last, safe 64-bit pointer cmp, and group by flags
+    if ( (a->flags & 0x200) != (b->flags & 0x200) )
+        return (a->flags & 0x200) ? 1 : -1;
+
+    rdDDrawSurface *tex_a = a->texture;
+    rdDDrawSurface *tex_b = b->texture;
+
+    if ( tex_a != tex_b )
+    {
+        if ( !tex_a ) return -1;
+        if ( !tex_b ) return 1;
+        int b16_a = (tex_a->is_16bit != 0);
+        int b16_b = (tex_b->is_16bit != 0);
+        if ( b16_a != b16_b )
+            return b16_a - b16_b;
+        return (uintptr_t)tex_a < (uintptr_t)tex_b ? -1 : 1;
+    }
+
+    if ( a->flags != b->flags )
+        return a->flags < b->flags ? -1 : 1;
+    return 0;
+}
+
+#ifndef TARGET_TWL
+// Added: iterative 3-way quicksort for rdCache_aHWNormalTris. Partitioning
+// translucent (flags & 0x200) tris last keeps opaque/cutout geometry writing Z
+// before alpha-blended tris; grouping by (is_16bit, texture, flags) matches
+// std3D_DrawRenderList's batch break, avoids indirect comparator overhead
+// (especially costly under WASM Asyncify), and handles the high duplicate-key
+// ratio (few materials, many tris) in O(N log K).
+static void rdCache_SortNormalTris(rdTri *arr, int n)
+{
+    if ( n <= 1 )
+        return;
+
+    int stackLo[64];
+    int stackHi[64];
+    int sp = 0;
+    int lo = 0;
+    int hi = n - 1;
+
+    for (;;)
+    {
+        while ( hi - lo > 16 )
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            if ( rdCache_TriCmp(&arr[mid], &arr[lo]) < 0 ) { rdTri t = arr[lo]; arr[lo] = arr[mid]; arr[mid] = t; }
+            if ( rdCache_TriCmp(&arr[hi], &arr[lo]) < 0 )  { rdTri t = arr[lo]; arr[lo] = arr[hi];  arr[hi] = t; }
+            if ( rdCache_TriCmp(&arr[hi], &arr[mid]) < 0 ) { rdTri t = arr[mid]; arr[mid] = arr[hi]; arr[hi] = t; }
+
+            rdTri pivot = arr[mid];
+            int lt = lo;
+            int i = lo;
+            int gt = hi;
+
+            while ( i <= gt )
+            {
+                int c = rdCache_TriCmp(&arr[i], &pivot);
+                if ( c < 0 )
+                {
+                    rdTri t = arr[lt]; arr[lt] = arr[i]; arr[i] = t;
+                    lt++;
+                    i++;
+                }
+                else if ( c > 0 )
+                {
+                    rdTri t = arr[i]; arr[i] = arr[gt]; arr[gt] = t;
+                    gt--;
+                }
+                else
+                {
+                    i++;
+                }
+            }
+
+            int leftLen = lt - lo;
+            int rightLen = hi - gt;
+            if ( leftLen < rightLen )
+            {
+                if ( rightLen > 1 ) { stackLo[sp] = gt + 1; stackHi[sp] = hi; sp++; }
+                hi = lt - 1;
+            }
+            else
+            {
+                if ( leftLen > 1 ) { stackLo[sp] = lo; stackHi[sp] = lt - 1; sp++; }
+                lo = gt + 1;
+            }
+        }
+
+        for ( int i = lo + 1; i <= hi; i++ )
+        {
+            rdTri key = arr[i];
+            int j = i - 1;
+            while ( j >= lo && rdCache_TriCmp(&arr[j], &key) > 0 )
+            {
+                arr[j + 1] = arr[j];
+                j--;
+            }
+            arr[j + 1] = key;
+        }
+
+        if ( sp == 0 )
+            break;
+        sp--;
+        lo = stackLo[sp];
+        hi = stackHi[sp];
+    }
+}
+#endif
+#endif
+
 void rdCache_DrawRenderList()
 {
     if ( rdCache_totalVerts )
@@ -1400,7 +1577,7 @@ void rdCache_DrawRenderList()
 #ifndef TARGET_TWL
 #ifndef RDCACHE_RENDER_NGONS
         if ( rdroid_curZBufferMethod == RD_ZBUFFER_READ_WRITE )
-            _qsort(rdCache_aHWNormalTris, rdCache_totalNormalTris, sizeof(rdTri), rdCache_TriCompare);
+            rdCache_SortNormalTris(rdCache_aHWNormalTris, rdCache_totalNormalTris); // Added: iterative 3-way quicksort
 #else
         if ( rdroid_curZBufferMethod == RD_ZBUFFER_READ_WRITE )
             _qsort(rdCache_aHWNormalNGons, rdCache_totalNormalNGons, sizeof(rdNGon), rdCache_NGonCompare);
@@ -1438,19 +1615,7 @@ void rdCache_DrawRenderList()
 #ifndef RDCACHE_RENDER_NGONS
 int rdCache_TriCompare(const void* a_, const void* b_)
 {
-    const rdTri* a = (const rdTri*)a_;
-    const rdTri* b = (const rdTri*)b_;
-
-    rdDDrawSurface *tex_b;
-    rdDDrawSurface *tex_a;
-
-    tex_b = b->texture;
-    tex_a = a->texture;
-
-    if ( tex_a->is_16bit == tex_b->is_16bit )
-        return tex_a - tex_b;
-    else
-        return tex_a->is_16bit != 0 ? 1 : -1;
+    return rdCache_TriCmp((const rdTri*)a_, (const rdTri*)b_);
 }
 #else
 int rdCache_NGonCompare(const void* a_, const void* b_)
@@ -1458,16 +1623,30 @@ int rdCache_NGonCompare(const void* a_, const void* b_)
     const rdNGon* a = (const rdNGon*)a_;
     const rdNGon* b = (const rdNGon*)b_;
 
+    // Added: sort translucent ngons last, safe 64-bit pointer cmp, and group by flags
+    if ( (a->flags & 0x200) != (b->flags & 0x200) )
+        return (a->flags & 0x200) ? 1 : -1;
+
     rdDDrawSurface *tex_b;
     rdDDrawSurface *tex_a;
 
     tex_b = b->texture;
     tex_a = a->texture;
 
-    if ( tex_a->is_16bit == tex_b->is_16bit )
-        return tex_a - tex_b;
-    else
-        return tex_a->is_16bit != 0 ? 1 : -1;
+    if ( tex_a != tex_b )
+    {
+        if ( !tex_a ) return -1;
+        if ( !tex_b ) return 1;
+        int b16_a = (tex_a->is_16bit != 0);
+        int b16_b = (tex_b->is_16bit != 0);
+        if ( b16_a != b16_b )
+            return b16_a - b16_b;
+        return (uintptr_t)tex_a < (uintptr_t)tex_b ? -1 : 1;
+    }
+
+    if ( a->flags != b->flags )
+        return a->flags < b->flags ? -1 : 1;
+    return 0;
 }
 #endif
 

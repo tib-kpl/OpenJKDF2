@@ -5,6 +5,7 @@
 #include "Main/Main.h"
 #include "Main/jkMain.h"
 #include "Main/jkGame.h"
+#include "Engine/rdroid.h"
 #include "Gui/jkGUI.h"
 #include "Gui/jkGUIRend.h"
 #include "Win95/stdDisplay.h"
@@ -69,15 +70,45 @@ extern int Window_xPos, Window_yPos;
 
 int Window_xSize = WINDOW_DEFAULT_WIDTH;
 int Window_ySize = WINDOW_DEFAULT_HEIGHT;
-int Window_screenXSize = WINDOW_DEFAULT_WIDTH;
-int Window_screenYSize = WINDOW_DEFAULT_HEIGHT;
+static int Window_screenXSize = WINDOW_DEFAULT_WIDTH;
+static int Window_screenYSize = WINDOW_DEFAULT_HEIGHT;
 int Window_isHiDpi = 0;
 int Window_isFullscreen = 0;
+int Window_fullscreenMode = WINDOW_MODE_WINDOWED;
+int Window_resW = 0;
+int Window_resH = 0;
+int Window_resHz = 0;
+int Window_rMode = -2; // idTech3/ioquake3 r_mode: -2 = Auto, -1 = Custom (r_width x r_height), 0..11 = standard modes
+int Window_rWidth = 0;
+int Window_rHeight = 0;
 int Window_needsRecreate = 0;
+
+// Standard idTech3 / ioquake3 r_mode resolution table
+static const int Window_aRModes[][2] = {
+    {320, 240},   // 0
+    {400, 300},   // 1
+    {512, 384},   // 2
+    {640, 480},   // 3
+    {800, 600},   // 4
+    {960, 720},   // 5
+    {1024, 768},  // 6
+    {1152, 864},  // 7
+    {1280, 1024}, // 8
+    {1600, 1200}, // 9
+    {2048, 1536}, // 10
+    {856, 480},   // 11
+};
+#define WINDOW_NUM_RMODES ((int)(sizeof(Window_aRModes) / sizeof(Window_aRModes[0])))
 int Window_bShouldPopSteamKeyboard = 0;
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+int Window_bRenderProbe = 0;
+#endif
 
 void Window_SetHiDpi(int val)
 {
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (Window_bRenderProbe) return;
+#endif
     if (Window_isHiDpi != val)
     {
         Window_isHiDpi = val;
@@ -88,29 +119,271 @@ void Window_SetHiDpi(int val)
     wuRegistry_SaveBool("Window_isHiDpi", Window_isHiDpi);
 }
 
-void Window_SetFullscreen(int val)
+void Window_SetFullscreenMode(int mode)
 {
-    if (Window_isFullscreen != val)
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (Window_bRenderProbe) return;
+#endif
+    if (mode < WINDOW_MODE_WINDOWED || mode > WINDOW_MODE_FULLSCREEN)
+        mode = WINDOW_MODE_WINDOWED;
+
+    int isFs = (mode != WINDOW_MODE_WINDOWED) ? 1 : 0;
+    if (Window_fullscreenMode != mode || Window_isFullscreen != isFs)
     {
-        // Reset window when exiting fullscreen
-        // TODO: Add settings for these sizes maybe?
-        if (Window_isFullscreen && !val) {
-            Window_xSize = WINDOW_DEFAULT_WIDTH;
-            Window_ySize = WINDOW_DEFAULT_HEIGHT;
-            Window_screenXSize = WINDOW_DEFAULT_WIDTH;
-            Window_screenYSize = WINDOW_DEFAULT_HEIGHT;
+        if (Window_isFullscreen && !isFs) {
+            if (Window_resW > 0 && Window_resH > 0) {
+                Window_xSize = Window_resW;
+                Window_ySize = Window_resH;
+                Window_screenXSize = Window_resW;
+                Window_screenYSize = Window_resH;
+            }
+            else {
+                Window_xSize = WINDOW_DEFAULT_WIDTH;
+                Window_ySize = WINDOW_DEFAULT_HEIGHT;
+                Window_screenXSize = WINDOW_DEFAULT_WIDTH;
+                Window_screenYSize = WINDOW_DEFAULT_HEIGHT;
+            }
 #ifdef SDL2_RENDER
             Window_xPos = SDL_WINDOWPOS_CENTERED;
             Window_yPos = SDL_WINDOWPOS_CENTERED;
 #endif
         }
 
-        Window_isFullscreen = val;
+        Window_fullscreenMode = mode;
+        Window_isFullscreen = isFs;
         Window_needsRecreate = 1;
     }
 
+    wuRegistry_SaveInt("Window_fullscreenMode", Window_fullscreenMode);
     wuRegistry_SaveBool("Window_isFullscreen", Window_isFullscreen);
-    
+}
+
+void Window_SetFullscreen(int val)
+{
+    Window_SetFullscreenMode(val ? WINDOW_MODE_BORDERLESS : WINDOW_MODE_WINDOWED);
+}
+
+void Window_SetResolution(int w, int h, int hz)
+{
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (Window_bRenderProbe) return;
+#endif
+    if (w <= 0 || h <= 0) {
+        w = 0;
+        h = 0;
+        hz = 0;
+    }
+    if (hz < 0)
+        hz = 0;
+
+    if (Window_resW != w || Window_resH != h || Window_resHz != hz)
+    {
+        Window_resW = w;
+        Window_resH = h;
+        Window_resHz = hz;
+
+        if (Window_fullscreenMode == WINDOW_MODE_WINDOWED) {
+            if (w > 0 && h > 0) {
+                Window_xSize = w;
+                Window_ySize = h;
+                Window_screenXSize = w;
+                Window_screenYSize = h;
+            }
+            else {
+                Window_xSize = WINDOW_DEFAULT_WIDTH;
+                Window_ySize = WINDOW_DEFAULT_HEIGHT;
+                Window_screenXSize = WINDOW_DEFAULT_WIDTH;
+                Window_screenYSize = WINDOW_DEFAULT_HEIGHT;
+            }
+        }
+        Window_needsRecreate = 1;
+    }
+
+    // Keep r_mode / r_width / r_height synchronized with the active resolution
+    Window_rWidth = w;
+    Window_rHeight = h;
+    if (w == 0 && h == 0) {
+        Window_rMode = -2;
+    }
+    else {
+        int matched = -1;
+        for (int i = 0; i < WINDOW_NUM_RMODES; i++) {
+            if (Window_aRModes[i][0] == w && Window_aRModes[i][1] == h) {
+                matched = i;
+                break;
+            }
+        }
+        Window_rMode = matched;
+    }
+
+    wuRegistry_SaveInt("Window_resW", Window_resW);
+    wuRegistry_SaveInt("Window_resH", Window_resH);
+    wuRegistry_SaveInt("Window_resHz", Window_resHz);
+}
+
+void Window_ApplyVideoCvars(void)
+{
+    int w = 0;
+    int h = 0;
+    int requestedMode = Window_rMode;
+
+    if (requestedMode == -2) {
+        w = 0;
+        h = 0;
+    }
+    else if (requestedMode == -1) {
+        if (Window_rWidth <= 0 || Window_rHeight <= 0)
+            return;
+        w = Window_rWidth;
+        h = Window_rHeight;
+    }
+    else if (requestedMode >= 0 && requestedMode < WINDOW_NUM_RMODES) {
+        w = Window_aRModes[requestedMode][0];
+        h = Window_aRModes[requestedMode][1];
+    }
+    else {
+        return;
+    }
+
+    int hz = (w == Window_resW && h == Window_resH) ? Window_resHz : 0;
+    Window_SetResolution(w, h, hz);
+    Window_rMode = requestedMode;
+}
+
+void Window_GetWindowSizePoints(int* outW, int* outH)
+{
+    int w = Window_screenXSize > 0 ? Window_screenXSize : WINDOW_DEFAULT_WIDTH;
+    int h = Window_screenYSize > 0 ? Window_screenYSize : WINDOW_DEFAULT_HEIGHT;
+    if (outW) *outW = w;
+    if (outH) *outH = h;
+}
+
+void Window_GetMenuBufferSize(int bGameplay, uint32_t* outW, uint32_t* outH)
+{
+    int presentW = 640, presentH = 480;
+    if (bGameplay)
+        Video_GetSceneRenderSize(&presentW, &presentH);
+    else
+        stdDisplay_GetPresentSize(&presentW, &presentH);
+    uint32_t baseW = (uint32_t)presentW;
+    uint32_t baseH = (uint32_t)presentH;
+
+    uint32_t newW = baseW;
+    uint32_t newH = baseH;
+    if (baseH > 0) {
+        newW = (uint32_t)((flex_t)baseW * ((480.0 * 2.0) / (flex_t)baseH) + 0.5);
+        newH = 480 * 2;
+    }
+
+    if (newW > baseW) {
+        newW = baseW;
+        newH = baseH;
+    }
+
+    if (newW < 640 || newH < 480) {
+        if (baseW > 0 && baseH > 0) {
+            if ((uint64_t)baseW * 480 >= (uint64_t)baseH * 640) {
+                newH = 480;
+                newW = (uint32_t)((flex_t)baseW * (480.0 / (flex_t)baseH) + 0.5);
+            }
+            else {
+                newW = 640;
+                newH = (uint32_t)((flex_t)baseH * (640.0 / (flex_t)baseW) + 0.5);
+            }
+        }
+        else {
+            newW = 640;
+            newH = 480;
+        }
+    }
+
+    if (outW) *outW = newW;
+    if (outH) *outH = newH;
+}
+
+int Window_EnumDisplayModes(WindowDisplayMode* outModes, int maxModes, int includeHz)
+{
+    int count = 0;
+    if (!outModes || maxModes <= 0)
+        return 0;
+
+    // Entry 0 is always Auto
+    outModes[count].w = 0;
+    outModes[count].h = 0;
+    outModes[count].hz = 0;
+    count++;
+
+#ifdef SDL2_RENDER
+    extern SDL_Window* displayWindow;
+    SDL_DisplayID displayID = displayWindow ? SDL_GetDisplayForWindow(displayWindow) : 0;
+    if (!displayID)
+        displayID = SDL_GetPrimaryDisplay();
+    if (displayID)
+    {
+        int numModes = 0;
+        SDL_DisplayMode** modes = SDL_GetFullscreenDisplayModes(displayID, &numModes);
+        if (modes)
+        {
+            for (int i = 0; i < numModes && count < maxModes; i++)
+            {
+                SDL_DisplayMode* m = modes[i];
+                if (!m || m->w <= 0 || m->h <= 0)
+                    continue;
+                int hz = includeHz ? (int)(m->refresh_rate + 0.5f) : 0;
+                int dup = 0;
+                for (int j = 1; j < count; j++)
+                {
+                    if (outModes[j].w == m->w && outModes[j].h == m->h && (!includeHz || outModes[j].hz == hz))
+                    {
+                        dup = 1;
+                        break;
+                    }
+                }
+                if (!dup)
+                {
+                    outModes[count].w = m->w;
+                    outModes[count].h = m->h;
+                    outModes[count].hz = hz;
+                    count++;
+                }
+            }
+            SDL_free(modes);
+        }
+    }
+
+    // Ensure classic 4:3 / 5:4 resolutions are always available in Windowed and Borderless Fullscreen modes.
+    if (!includeHz)
+    {
+        static const int classicModes[][2] = {
+            {640, 480},
+            {800, 600},
+            {1024, 768},
+            {1280, 1024},
+        };
+        for (size_t i = 0; i < sizeof(classicModes) / sizeof(classicModes[0]) && count < maxModes; i++)
+        {
+            int cw = classicModes[i][0];
+            int ch = classicModes[i][1];
+            int dup = 0;
+            for (int j = 1; j < count; j++)
+            {
+                if (outModes[j].w == cw && outModes[j].h == ch)
+                {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (!dup)
+            {
+                outModes[count].w = cw;
+                outModes[count].h = ch;
+                outModes[count].hz = 0;
+                count++;
+            }
+        }
+    }
+#endif
+    return count;
 }
 
 //static wm_handler Window_ext_handlers[16] = {0};
@@ -380,6 +653,54 @@ int Window_DefaultHandler(HWND hWnd, UINT Msg, WPARAM wParam, LPARAM lParam, voi
 SDL_Window* displayWindow = NULL;
 SDL_Event event;
 SDL_GLContext glWindowContext;
+static int Window_bHeadlessStartup = 0;
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+#include "Win95/RenderProbe.h"
+#include <sys/stat.h>
+static RenderProbeOptions Window_probe;
+static uint64_t Window_probeStarted, Window_probeGameplayStarted;
+static int Window_probeFrames, Window_probeCapture;
+
+void Window_RenderProbeApplySettings(void)
+{
+    if (!Window_bRenderProbe) return;
+    jkPlayer_enableBloom = Window_probe.bloom;
+    jkPlayer_enableSSAO = Window_probe.ssao;
+    jkPlayer_enableVsync = 0;
+#ifdef RDRASTER_SOFTWARE_RENDERER
+    rdroid_bSoftwareRenderer = 0;
+#endif
+    Window_isFullscreen = Window_isHiDpi = 0;
+    Window_bShouldPopSteamKeyboard = Window_bNeedsKeyboardFixed = 0;
+}
+
+void Window_RenderProbeGameplayFrame(void)
+{
+#ifdef STD3D_SUPPORTS_CAPTURE
+    if (!Window_bRenderProbe || g_should_exit) return;
+    uint64_t now = SDL_GetTicks();
+    if (!Window_probeGameplayStarted) Window_probeGameplayStarted = now;
+    if (now - Window_probeGameplayStarted < (uint64_t)Window_probe.delayMs) return;
+    ++Window_probeFrames;
+    int target = ((Window_probeCapture + 1) * Window_probe.frames + 2) / 3;
+    if (Window_probeFrames < target) return;
+    char filename[768];
+    snprintf(filename, sizeof(filename), "%s/frame-%06d.png", Window_probe.output, Window_probeFrames);
+    extern int std3D_RenderProbeCapture(const char*, int, int, int);
+    if (!std3D_RenderProbeCapture(filename, Window_probe.width, Window_probe.height, Window_probeFrames)) {
+        fprintf(stderr, "RENDERPROBE_FAILED capture frame=%d\n", Window_probeFrames);
+        exit(3);
+    }
+    ++Window_probeCapture;
+    if (Window_probeCapture == 3) {
+        printf("RENDERPROBE_COMPLETE frames=%d captures=3 elapsed_ms=%llu\n", Window_probeFrames, (unsigned long long)(now-Window_probeGameplayStarted));
+        fflush(stdout);
+        g_should_exit = 1;
+    }
+#endif
+}
+
+#endif
 
 int Window_lastXRel = 0;
 int Window_lastYRel = 0;
@@ -403,23 +724,16 @@ int last_jkQuakeConsole_bOpen = 0;
 int Window_menu_mouseX = 0;
 int Window_menu_mouseY = 0;
 
-extern int jkGuiBuildMulti_bRendering;
-
-// map raw SDL window coords into the letterboxed 640x480 canvas.
-// The same 4:3 pillarbox math the GL present side uses (std3D_DrawMenu)
+// map raw SDL window coords into the letterboxed 640x480 canvas via shared Video_GetMenuViewport.
 static void Window_TranslateMouseToCanvas(int rawX, int rawY, int* pOutX, int* pOutY)
 {
     if (!jkGame_isDDraw)
     {
-        flex_t fX = (flex_t)rawX;
-        flex_t fY = (flex_t)rawY;
+        flex_t menu_x = 0.0, menu_y = 0.0, menu_w = 640.0, menu_h = 480.0;
+        Video_GetMenuViewport(Window_screenXSize, Window_screenYSize, &menu_x, &menu_y, &menu_w, &menu_h);
 
-        // Keep 4:3 aspect
-        flex_t menu_x = ((flex_t)Window_screenXSize - ((flex_t)Window_screenYSize * (640.0 / 480.0))) / 2.0;
-        flex_t menu_w = ((flex_t)Window_screenYSize * (640.0 / 480.0));
-
-        *pOutX = (int)(((fX - menu_x) / (flex_t)menu_w) * 640.0);
-        *pOutY = (int)((fY / (flex_t)Window_screenYSize) * 480.0);
+        *pOutX = (menu_w > 0.0) ? (int)((((flex_t)rawX - menu_x) / menu_w) * 640.0) : 0;
+        *pOutY = (menu_h > 0.0) ? (int)((((flex_t)rawY - menu_y) / menu_h) * 480.0) : 0;
     }
     else
     {
@@ -429,6 +743,8 @@ static void Window_TranslateMouseToCanvas(int rawX, int rawY, int* pOutX, int* p
 
     if (*pOutX < 0)
         *pOutX = 0;
+    if (*pOutY < 0)
+        *pOutY = 0;
 }
 
 void Window_HandleMouseMove(SDL_MouseMotionEvent *event)
@@ -586,55 +902,39 @@ void Window_HandleWindowEvent(SDL_Event* event)
 
 #if defined(WIN64_MINGW) || defined(_WIN32)
 CHAR my_getch() {
-    DWORD mode, cc;
-    DWORD num;
+    DWORD mode;
+    DWORD num = 0;
     INPUT_RECORD irInBuf[1];
     HANDLE h = GetStdHandle( STD_INPUT_HANDLE );
 
-    if (h == NULL) {
-        return 0; // console not found
+    if (h == NULL || h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) {
+        return 0; // No console input (including redirected files and pipes).
     }
 
-    GetConsoleMode( h, &mode );
-    SetConsoleMode( h, mode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT) );
-    TCHAR c = 0;
-    GetNumberOfConsoleInputEvents(h, &num);
-    if (num)
-    {
-        if (!ReadConsoleInput(
-            h,      // input buffer handle 
-            irInBuf,     // buffer to read into 
-            1,         // size of read buffer 
-            &num))
-        {
-
-        }
-        else
-        {
-            if (irInBuf[0].EventType == KEY_EVENT && irInBuf[0].Event.KeyEvent.bKeyDown) {
-                c = irInBuf[0].Event.KeyEvent.uChar.AsciiChar;
-            }
-        }
+    if (!GetNumberOfConsoleInputEvents(h, &num) || !num) {
+        return 0;
     }
-    SetConsoleMode( h, mode );
-    return c;
+
+    // ReadConsoleInput reads events directly; line/echo modes only govern
+    // ReadConsole/ReadFile and need not be changed on an inherited console.
+    if (!ReadConsoleInput(h, irInBuf, 1, &num) || !num) {
+        return 0;
+    }
+    if (irInBuf[0].EventType == KEY_EVENT && irInBuf[0].Event.KeyEvent.bKeyDown) {
+        return irInBuf[0].Event.KeyEvent.uChar.AsciiChar;
+    }
+    return 0;
 }
 
 int my_kbhit() {
-    DWORD num;
-    DWORD mode, cc;
+    DWORD num = 0;
+    DWORD mode;
     HANDLE h = GetStdHandle( STD_INPUT_HANDLE );
-    if (h == NULL) {
-        return 0; // console not found
+    if (h == NULL || h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode)) {
+        return 0; // No console input (including redirected files and pipes).
     }
 
-    GetConsoleMode( h, &mode );
-    SetConsoleMode( h, mode & ~(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT) );
-    
-    GetNumberOfConsoleInputEvents(h, &num);
-    SetConsoleMode( h, mode );
-
-    return num;
+    return GetNumberOfConsoleInputEvents(h, &num) && num > 0;
 }
 #else
 int my_kbhit() {
@@ -733,24 +1033,12 @@ void Window_UpdateHeadless()
 
     if (!jkGame_isDDraw)
     {
-
-        if (!jkGuiBuildMulti_bRendering) {
-            std3D_StartScene();
+        std3D_StartScene();
 #ifdef QUAKE_CONSOLE
-            jkQuakeConsole_Render();
+        jkQuakeConsole_Render();
 #endif
-            std3D_DrawMenu();
-            std3D_EndScene();
-            //SDL_GL_SwapWindow(displayWindow);
-        }
-        else {
-#ifdef QUAKE_CONSOLE
-            jkQuakeConsole_Render();
-#endif
-            std3D_DrawMenu();
-            //SDL_GL_SwapWindow(displayWindow);
-            //menu_framelimit_amt_ms = 64;
-        }
+        std3D_DrawMenu();
+        std3D_EndScene();
     }
     else
     {
@@ -787,6 +1075,34 @@ static int Window_bInSdlUpdate = 0;
 
 void Window_SdlUpdate()
 {
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    stdCapture_CheckDeadline(SDL_GetTicks());
+#endif
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (Window_bRenderProbe) {
+        SDL_Event probeEvent;
+        while (SDL_PollEvent(&probeEvent)) {
+            if (probeEvent.type == SDL_EVENT_QUIT) g_should_exit = 1;
+        }
+        Window_RenderProbeApplySettings();
+        g_app_active = g_window_active = g_app_suspended = 1;
+        if (Window_resized) {
+            jkMain_FixRes();
+            if (!jkGui_SetModeMenu(0)) stdDisplay_SetMode(0,0,0);
+            Window_resized = 0;
+        }
+        if (!jkGame_isDDraw) {
+            std3D_StartScene(); std3D_DrawMenu(); std3D_EndScene();
+            SDL_GL_SwapWindow(displayWindow);
+        }
+        if (SDL_GetTicks() - Window_probeStarted > 120000) {
+            fprintf(stderr,"RENDERPROBE_FAILED timeout before three captures\n");
+            exit(4);
+        }
+        SDL_Delay(1);
+        return;
+    }
+#endif
     if (Main_bHeadless)
     {
         Window_UpdateHeadless();
@@ -813,6 +1129,9 @@ void Window_SdlUpdate()
 
     while (SDL_PollEvent(&event))
     {
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+        if (stdCapture_IsActive()) continue; // The user's keyboard, mouse and controller never drive capture.
+#endif
         int bIsOdin = 0;
         int bIsGamepad = 0;
 
@@ -1302,23 +1621,13 @@ void Window_SdlUpdate()
 
         SDL_SetWindowRelativeMouseMode(displayWindow, false);
 
-        if (!jkGuiBuildMulti_bRendering) {
-            std3D_StartScene();
+        std3D_StartScene();
 #ifdef QUAKE_CONSOLE
-            jkQuakeConsole_Render();
+        jkQuakeConsole_Render();
 #endif
-            std3D_DrawMenu();
-            std3D_EndScene();
-            SDL_GL_SwapWindow(displayWindow);
-        }
-        else {
-#ifdef QUAKE_CONSOLE
-            jkQuakeConsole_Render();
-#endif
-            std3D_DrawMenu();
-            SDL_GL_SwapWindow(displayWindow);
-            //menu_framelimit_amt_ms = 64;
-        }
+        std3D_DrawMenu();
+        std3D_EndScene();
+        SDL_GL_SwapWindow(displayWindow);
 
         if (Window_needsRecreate) {
             std3D_PurgeEntireTextureCache();
@@ -1399,13 +1708,18 @@ void Window_SdlUpdateModal()
 void Window_SdlVblank()
 {
     if (Main_bHeadless) return;
+    // Added: menu sub-canvas 3D passes (character preview, DroidWorks 3D views, map screen)
+    // call rdFinishFrame() mid-paint; only full-screen gameplay swaps in vblank.
+    if (!jkGame_isDDraw) return;
+#if !defined(RENDER_GL11)
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (stdCapture_FrameReady()) stdCapture_Complete(std3D_CaptureInspectionFrame());
+#endif
+#endif
 
     //static uint32_t roundtrip = 0;
     //uint32_t before = stdPlatform_GetTimeMsec();
     jkGame_ScreenshotFlush(); // Added: F12 shots capture the finished frame
-#ifdef ARCH_WASM
-    if (!jkGuiBuildMulti_bRendering)
-#endif
     SDL_GL_SwapWindow(displayWindow);
     //uint32_t after = stdPlatform_GetTimeMsec();
     //printf("%u %u\n", after-before, before-roundtrip);
@@ -1451,27 +1765,26 @@ void Window_RecreateSDL2Window()
     stdPlatform_Printf("Recreating SDL2 Window!\n");
     Window_needsRecreate = 0;
 
+    SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
+
     if (displayWindow) {
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+        if (!Window_bRenderProbe)
+#endif
+            flags = SDL_GetWindowFlags(displayWindow) | SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
+        flags &= ~(SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+
         std3D_FreeResources();
         SDL_GL_DestroyContext(glWindowContext);
         SDL_DestroyWindow(displayWindow);
+        glWindowContext = NULL;
+        displayWindow = NULL;
     }
 
     // HACK: side-step the json stuff
     if (Window_bShouldPopSteamKeyboard) {
         Window_isFullscreen = 1;
         Window_isHiDpi = 1;
-    }
-
-    SDL_WindowFlags flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
-
-    if (displayWindow) {
-        flags = SDL_GetWindowFlags(displayWindow);
-        //std3D_FreeResources();
-        //SDL_GL_DestroyContext(glWindowContext);
-        //SDL_DestroyWindow(displayWindow);
-
-        flags |= SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
     }
 
 #ifdef WIN64_STANDALONE
@@ -1503,8 +1816,43 @@ void Window_RecreateSDL2Window()
     flags = SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
 #endif
 
+    // SDL/GL initialization precedes Main_Startup's command-line parsing.
+    // Keep that bootstrap context, but never show or focus its headless window.
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (Window_bHeadlessStartup || Window_bRenderProbe) {
+#else
+    if (Window_bHeadlessStartup) {
+#endif
+        flags |= SDL_WINDOW_HIDDEN;
+    }
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (stdCapture_IsActive()) {
+        flags |= SDL_WINDOW_HIDDEN | SDL_WINDOW_NOT_FOCUSABLE;
+        flags &= ~(SDL_WINDOW_FULLSCREEN | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        Window_screenXSize = stdCapture_request.width;
+        Window_screenYSize = stdCapture_request.height;
+    }
+#endif
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (Window_bRenderProbe) {
+        flags = SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN | SDL_WINDOW_NOT_FOCUSABLE;
+        Window_screenXSize = Window_probe.width;
+        Window_screenYSize = Window_probe.height;
+    }
+#endif
+
     // SDL3 SDL_CreateWindow() dropped the x/y position params; position is set
     // separately below via SDL_SetWindowPosition() on desktop.
+#if !defined(ARCH_WASM) && !defined(TARGET_ANDROID) && !defined(TARGET_IOS)
+    if (Window_fullscreenMode == WINDOW_MODE_WINDOWED && Window_resW > 0 && Window_resH > 0
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+        && !stdCapture_IsActive() && !Window_bRenderProbe
+#endif
+    ) {
+        Window_screenXSize = Window_resW;
+        Window_screenYSize = Window_resH;
+    }
+#endif
 #ifdef ARCH_WASM
     displayWindow = SDL_CreateWindow(Window_isHiDpi ? "OpenJKDF2 HiDPI" : "OpenJKDF2", canvas_get_width(), canvas_get_height(), flags);
 #elif defined(TARGET_ANDROID)
@@ -1515,17 +1863,59 @@ void Window_RecreateSDL2Window()
     if (!displayWindow) {
         char errtmp[256];
         snprintf(errtmp, 256, "!! Failed to create SDL2 window !!\n%s", SDL_GetError());
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error", errtmp, NULL);
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+        if (Window_bHeadlessStartup || Window_bRenderProbe) {
+#else
+        if (Window_bHeadlessStartup) {
+#endif
+            fprintf(stderr, "%s\n", errtmp);
+        }
+        else {
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error", errtmp, NULL);
+        }
         exit (-1);
     }
     //SDL_SetRenderDrawBlendMode(displayRenderer, SDL_BLENDMODE_BLEND);
 
 #if !defined(ARCH_WASM) && !defined(TARGET_ANDROID) && !defined(TARGET_IOS)
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (!Window_bRenderProbe)
+#endif
     SDL_SetWindowPosition(displayWindow, Window_xPos, Window_yPos);
 #endif
 
-    SDL_SetWindowFullscreen(displayWindow, Window_isFullscreen ? true : false);
-    SDL_RaiseWindow(displayWindow);
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (!Window_bHeadlessStartup && !Window_bRenderProbe) {
+#else
+    if (!Window_bHeadlessStartup) {
+#endif
+        if (Window_fullscreenMode == WINDOW_MODE_FULLSCREEN) {
+            SDL_DisplayID displayID = SDL_GetDisplayForWindow(displayWindow);
+            if (!displayID)
+                displayID = SDL_GetPrimaryDisplay();
+            SDL_DisplayMode closest;
+            if (displayID && Window_resW > 0 && Window_resH > 0
+                && SDL_GetClosestFullscreenDisplayMode(displayID, Window_resW, Window_resH, (float)Window_resHz, Window_isHiDpi ? true : false, &closest)) {
+                SDL_SetWindowFullscreenMode(displayWindow, &closest);
+            }
+            else if (displayID) {
+                const SDL_DisplayMode* desktopMode = SDL_GetDesktopDisplayMode(displayID);
+                SDL_SetWindowFullscreenMode(displayWindow, desktopMode);
+            }
+            else {
+                SDL_SetWindowFullscreenMode(displayWindow, NULL);
+            }
+            SDL_SetWindowFullscreen(displayWindow, true);
+        }
+        else if (Window_fullscreenMode == WINDOW_MODE_BORDERLESS) {
+            SDL_SetWindowFullscreenMode(displayWindow, NULL);
+            SDL_SetWindowFullscreen(displayWindow, true);
+        }
+        else {
+            SDL_SetWindowFullscreen(displayWindow, false);
+        }
+        SDL_RaiseWindow(displayWindow);
+    }
 
 #ifdef TARGET_IOS
     if (!iosAngle_CreateContext(displayWindow))
@@ -1563,7 +1953,16 @@ void Window_RecreateSDL2Window()
     {
         char errtmp[256];
         snprintf(errtmp, 256, "!! Failed to initialize SDL OpenGL context !!\n%s", SDL_GetError());
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error", errtmp, NULL);
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+        if (Window_bHeadlessStartup || Window_bRenderProbe) {
+#else
+        if (Window_bHeadlessStartup) {
+#endif
+            fprintf(stderr, "%s\n", errtmp);
+        }
+        else {
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error", errtmp, NULL);
+        }
         exit(-1);
     }
 #endif // TARGET_IOS
@@ -1571,11 +1970,24 @@ void Window_RecreateSDL2Window()
     SDL_GL_MakeCurrent(displayWindow, glWindowContext);
     SDL_GL_SetSwapInterval(jkPlayer_enableVsync); // Disable vsync
 #if !defined(TARGET_ANDROID) && !defined(TARGET_IOS)
-    SDL_StartTextInput(displayWindow);
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (!Window_bHeadlessStartup && !Window_bRenderProbe) {
+#else
+    if (!Window_bHeadlessStartup) {
+#endif
+        SDL_StartTextInput(displayWindow);
+    }
 #endif
 
     SDL_GetWindowSizeInPixels(displayWindow, &Window_xSize, &Window_ySize);
     SDL_GetWindowSize(displayWindow, &Window_screenXSize, &Window_screenYSize);
+    if (jkGame_isDDraw) {
+        jkMain_FixRes();
+        stdDisplay_SetMode(0, 0, 0);
+    }
+    else {
+        stdDisplay_RecreateTextures();
+    }
 
     Window_resized = 1;
 }
@@ -1601,6 +2013,53 @@ int Window_Main_Linux(int argc, char** argv)
 {
     char cmdLine[1024];
     int result;
+
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (!stdCapture_Init(argc, argv)) { fprintf(stderr, "capture: invalid request or isolated session\n"); return 6; }
+    if (stdCapture_IsActive()) {
+#if defined(RENDER_GL11) || defined(ARCH_WASM) || defined(TARGET_ANDROID) || defined(TARGET_IOS)
+        fprintf(stderr, "capture: this backend is unsupported\n"); return 6;
+#endif
+        Window_isFullscreen = 0;
+        Window_isHiDpi = 0;
+    }
+    if (!RenderProbe_Parse(argc, argv, &Window_probe)) {
+        fprintf(stderr,"Invalid render probe options: requires -renderprobe -autostart -renderout ABSOLUTE_LOCAL_DIRECTORY; width640..4096 height480..2160 frames3..18000 delayms0..60000 bloom/ssao0|1; incompatible with -headless.\n");
+        exit(2);
+    }
+    Window_bRenderProbe = Window_probe.enabled;
+#endif
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (Window_bRenderProbe) {
+#if !defined(TARGET_CAN_JKGM) || defined(RENDER_GL11) || defined(TARGET_ANDROID) || defined(TARGET_IOS) || defined(ARCH_WASM)
+        fprintf(stderr,"Render probe requires the desktop OpenGL3 renderer with PNG support.\n"); exit(2);
+#else
+        struct stat outputStat;
+        if (stat(Window_probe.output,&outputStat) || !(outputStat.st_mode & S_IFDIR)) {
+            fprintf(stderr,"Render probe output directory must already exist.\n"); exit(2);
+        }
+        if (stat("resource/jk_.cd", &outputStat) || outputStat.st_size != 4) {
+            fprintf(stderr,"Render probe requires an existing local game-data working directory (resource/jk_.cd); no installer or picker will be opened.\n"); exit(2);
+        }
+        Window_probeFrames = Window_probeCapture = 0;
+        Window_probeGameplayStarted = 0;
+        Window_probeStarted = SDL_GetTicks();
+        Window_RenderProbeApplySettings();
+#endif
+    }
+#endif
+
+    Window_bHeadlessStartup = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!__strcmpi(argv[i], "-headless") || !__strcmpi(argv[i], "/headless")) {
+            Window_bHeadlessStartup = 1;
+            break;
+        }
+    }
+
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (stdCapture_IsActive()) Window_bHeadlessStartup = 1;
+#endif
 
     // Init SDL
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
@@ -1634,10 +2093,22 @@ int Window_Main_Linux(int argc, char** argv)
     // what iosAudioSession_Initialize() installs, so SDL leaves the session alone.
 #endif
 
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    SDL_Init(stdCapture_IsActive() ? SDL_INIT_VIDEO : SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD);
+#endif
+#ifndef OPENJKDF2_ENABLE_CAPTURE
     SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD);
+#endif
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    stdCapture_CheckDeadline(SDL_GetTicks());
+#endif
 
     
-    if ((SDL_GetHintBoolean("SteamClientLaunch", 0) || SDL_GetHintBoolean("SteamOS", 0) || SDL_GetHintBoolean("SteamDeck", 0)) && SDL_GetHintBoolean("SteamGamepadUI", 0)) {
+    if (
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+        !stdCapture_IsActive() &&
+#endif
+        (SDL_GetHintBoolean("SteamClientLaunch", 0) || SDL_GetHintBoolean("SteamOS", 0) || SDL_GetHintBoolean("SteamDeck", 0)) && SDL_GetHintBoolean("SteamGamepadUI", 0)) {
         Window_bShouldPopSteamKeyboard = 1;
         Window_isFullscreen = 1;
         Window_isHiDpi = 1;
@@ -1710,11 +2181,21 @@ int Window_Main_Linux(int argc, char** argv)
     
     for (int i = 1; i < argc; i++)
     {
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+        int probeArgSize = RenderProbe_OptionSize(argv[i]);
+        if (probeArgSize) { i += probeArgSize-1; continue; }
+        if ((Window_bRenderProbe || stdCapture_IsActive()) && strlen(cmdLine)+strlen(argv[i])+2 >= sizeof(cmdLine)) {
+            fprintf(stderr,"Capture/probe engine command line is too long.\n"); exit(2);
+        }
+#endif
         strcat(cmdLine, argv[i]);
         strcat(cmdLine, " ");
     }
     
     result = Main_Startup(cmdLine);
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    Window_RenderProbeApplySettings();
+#endif
 
 #if defined(TARGET_ANDROID) || defined(TARGET_IOS)
     // Added: handhelds/phones default to fullscreen (no status bar) at native
@@ -1723,20 +2204,39 @@ int Window_Main_Linux(int argc, char** argv)
 #else
     const int bDefaultFullscreen = 0;
 #endif
-    int fullscreen = wuRegistry_GetBool("Window_isFullscreen", bDefaultFullscreen);
+    int legacyFullscreen = wuRegistry_GetBool("Window_isFullscreen", bDefaultFullscreen);
+    int fullscreenMode = wuRegistry_GetInt("Window_fullscreenMode", legacyFullscreen ? WINDOW_MODE_BORDERLESS : WINDOW_MODE_WINDOWED);
     int hidpi = wuRegistry_GetBool("Window_isHiDpi", bDefaultFullscreen);
-    Window_SetFullscreen(fullscreen);
+    int resW = wuRegistry_GetInt("Window_resW", 0);
+    int resH = wuRegistry_GetInt("Window_resH", 0);
+    int resHz = wuRegistry_GetInt("Window_resHz", 0);
+    Window_SetResolution(resW, resH, resHz);
+    Window_SetFullscreenMode(fullscreenMode);
     Window_SetHiDpi(hidpi);
     Window_RecreateSDL2Window();
 
-    if (!result) return result;
+    if (!result) {
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+        if (Window_bRenderProbe) {
+            fprintf(stderr, "RENDERPROBE_FAILED engine startup\n");
+            return 7;
+        }
+#endif
+        return result;
+    }
 
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (Main_bHeadless && !stdCapture_IsActive())
+#else
     if (Main_bHeadless)
+#endif
     {
         if (displayWindow) {
             std3D_FreeResources();
             SDL_GL_DestroyContext(glWindowContext);
             SDL_DestroyWindow(displayWindow);
+            glWindowContext = NULL;
+            displayWindow = NULL;
         }
     }
 
@@ -1766,7 +2266,11 @@ int Window_Main_Linux(int argc, char** argv)
 #endif
 
     // Added
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (jkPlayer_bHasLoadedSettingsOnce && !Window_bRenderProbe) {
+#else
     if (jkPlayer_bHasLoadedSettingsOnce) {
+#endif
         jkPlayer_WriteConf(jkPlayer_playerShortName);
     }
 
@@ -1782,6 +2286,13 @@ int Window_Main_Linux(int argc, char** argv)
 #endif
 
     Main_Shutdown();
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (Window_bRenderProbe) {
+        if (Window_probeCapture == 3) return 0;
+        fprintf(stderr, "RENDERPROBE_FAILED stopped before three captures\n");
+        return 6;
+    }
+#endif
     return 1;
 }
 

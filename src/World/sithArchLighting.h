@@ -7,6 +7,9 @@
 
 void sithArchLighting_Free(SithWorld* pWorld);
 int sithArchLighting_ParseSection(SithWorld *pWorld, int unk);
+#ifdef SITHRENDER_ARCH_LIGHT_SAMPLING
+flex_t sithArchLighting_ThingAmbient(SithThing* pThing, flex_t ambient); // Added
+#endif
 
 #endif // JKM_LIGHTING
 

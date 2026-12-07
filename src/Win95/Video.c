@@ -1,4 +1,5 @@
 #include "Video.h"
+#include "Win95/Window.h"
 
 #include "Engine/rdroid.h"
 #include "Engine/sithCamera.h"
@@ -6,6 +7,7 @@
 #include "Win95/stdDisplay.h"
 #include "Platform/std3D.h"
 #include "General/stdPalEffects.h"
+#include "Main/Main.h"
 #include "Main/jkHud.h"
 #include "Main/jkHudInv.h"
 #include "Main/jkHudScope.h"
@@ -33,6 +35,278 @@ tVBuffer* Video_pOverlayMapBuffer = NULL;
 tVBuffer Video_overlayMapBuffer;
 #endif
 
+// Added: shared presentation viewport and active rdCanvas dimension helpers
+void Video_GetGameplayViewport(int backbufW, int backbufH, int* outX, int* outY, int* outW, int* outH)
+{
+    int vpX = 0, vpY = 0, vpW = backbufW, vpH = backbufH;
+#ifdef SDL2_RENDER
+    if (Window_resW > 0 && Window_resH > 0 && backbufW > 0 && backbufH > 0)
+    {
+        double targetAspect = (double)Window_resW / (double)Window_resH;
+        double winAspect = (double)backbufW / (double)backbufH;
+        double aspectDiff = winAspect - targetAspect;
+        if (aspectDiff < 0.0) aspectDiff = -aspectDiff;
+        if (aspectDiff > 0.005)
+        {
+            if (winAspect > targetAspect)
+            {
+                vpH = backbufH;
+                vpW = (int)((double)backbufH * targetAspect + 0.5);
+                if (vpW > backbufW) vpW = backbufW;
+                vpX = (backbufW - vpW) / 2;
+                vpY = 0;
+            }
+            else
+            {
+                vpW = backbufW;
+                vpH = (int)((double)backbufW / targetAspect + 0.5);
+                if (vpH > backbufH) vpH = backbufH;
+                vpX = 0;
+                vpY = (backbufH - vpH) / 2;
+            }
+        }
+    }
+#endif
+    if (vpW < 1) vpW = 1;
+    if (vpH < 1) vpH = 1;
+    if (outX) *outX = vpX;
+    if (outY) *outY = vpY;
+    if (outW) *outW = vpW;
+    if (outH) *outH = vpH;
+}
+
+void Video_GetMenuViewport(int containerW, int containerH, flex_t* outX, flex_t* outY, flex_t* outW, flex_t* outH)
+{
+    flex_t vpX = 0.0;
+    flex_t vpY = 0.0;
+    flex_t vpW = (flex_t)(containerW > 0 ? containerW : 640);
+    flex_t vpH = (flex_t)(containerH > 0 ? containerH : 480);
+
+    if (containerW > 0 && containerH > 0)
+    {
+        if ((int64_t)containerW * 480 >= (int64_t)containerH * 640)
+        {
+            vpH = (flex_t)containerH;
+            vpW = (flex_t)containerH * (640.0 / 480.0);
+            vpX = ((flex_t)containerW - vpW) * 0.5;
+            vpY = 0.0;
+        }
+        else
+        {
+            vpW = (flex_t)containerW;
+            vpH = (flex_t)containerW * (480.0 / 640.0);
+            vpX = 0.0;
+            vpY = ((flex_t)containerH - vpH) * 0.5;
+        }
+    }
+
+    if (outX) *outX = vpX;
+    if (outY) *outY = vpY;
+    if (outW) *outW = vpW;
+    if (outH) *outH = vpH;
+}
+
+void Video_GetSceneRenderSize(int* outW, int* outH)
+{
+    int w = 640, h = 480;
+    stdDisplay_GetPresentSize(&w, &h);
+#ifdef SDL2_RENDER
+    if (Window_resW > 0 && Window_resH > 0)
+    {
+        w = Window_resW;
+        h = Window_resH;
+    }
+#endif
+    if (w < 1) w = 640;
+    if (h < 1) h = 480;
+    if (outW) *outW = w;
+    if (outH) *outH = h;
+}
+
+void Video_GetActiveCanvasSurfaceSize(int* outW, int* outH)
+{
+    rdCanvas* pCanvas = (rdCamera_g_pCurCamera && rdCamera_g_pCurCamera->pCanvas) ? rdCamera_g_pCurCamera->pCanvas : Video_pCanvas;
+    int w = 640;
+    int h = 480;
+    if (pCanvas)
+    {
+        if (pCanvas->pVBuffer && pCanvas->pVBuffer->format.width > 0 && pCanvas->pVBuffer->format.height > 0)
+        {
+            w = (int)pCanvas->pVBuffer->format.width;
+            h = (int)pCanvas->pVBuffer->format.height;
+        }
+        else
+        {
+            w = pCanvas->widthMinusOne + 1;
+            h = pCanvas->heightMinusOne + 1;
+        }
+    }
+    if (w < 1) w = 640;
+    if (h < 1) h = 480;
+    if (outW) *outW = w;
+    if (outH) *outH = h;
+}
+
+#ifdef SDL2_RENDER
+void Video_CalcPngMenuBackgroundQuad(
+    int presentW, int presentH, int pngW, int pngH,
+    flex_t* outX0, flex_t* outY0, flex_t* outX1, flex_t* outY1,
+    flex_t* outU0, flex_t* outV0, flex_t* outU1, flex_t* outV1
+)
+{
+    if (presentW < 1) presentW = 640;
+    if (presentH < 1) presentH = 480;
+    if (pngW < 1) pngW = 640;
+    if (pngH < 1) pngH = 480;
+
+    flex_t menuX, menuY, menuW, menuH;
+    Video_GetMenuViewport(presentW, presentH, &menuX, &menuY, &menuW, &menuH);
+    (void)menuX;
+    (void)menuW;
+
+    flex_t pngAspect = (flex_t)pngW / (flex_t)pngH;
+    flex_t pngDisplayW = menuH * pngAspect;
+
+    flex_t x0 = (flex_t)0.0;
+    flex_t x1 = (flex_t)presentW;
+    flex_t u0 = (flex_t)0.0;
+    flex_t u1 = (flex_t)1.0;
+
+    if (pngDisplayW <= (flex_t)presentW)
+    {
+        x0 = ((flex_t)presentW - pngDisplayW) * (flex_t)0.5;
+        x1 = x0 + pngDisplayW;
+    }
+    else if (pngDisplayW > (flex_t)0.0)
+    {
+        flex_t cropX = (flex_t)presentW / pngDisplayW;
+        u0 = (flex_t)0.5 - (flex_t)0.5 * cropX;
+        u1 = (flex_t)0.5 + (flex_t)0.5 * cropX;
+    }
+
+    if (outX0) *outX0 = x0;
+    if (outY0) *outY0 = menuY;
+    if (outX1) *outX1 = x1;
+    if (outY1) *outY1 = menuY + menuH;
+    if (outU0) *outU0 = u0;
+    if (outV0) *outV0 = (flex_t)0.0;
+    if (outU1) *outU1 = u1;
+    if (outV1) *outV1 = (flex_t)1.0;
+}
+
+void Video_EmitCutsceneSubrects(int presentW, int presentH, Video_MenuSubrectEmitFn emitFn, void* userData)
+{
+    if (!emitFn)
+        return;
+
+    if (presentW < 1) presentW = 640;
+    if (presentH < 1) presentH = 480;
+
+    double fake_windowW = (double)presentW;
+    double fake_windowH = (double)presentH;
+
+    int video_height = Main_bMotsCompat ? 350 : 300;
+    int subs_y = Main_bMotsCompat ? 400 : 350;
+    int subs_h = Main_bMotsCompat ? 80  : 130;
+
+    // Limit ultrawide video width to 16:9
+    if (presentW > presentH && ((double)presentW / (double)presentH) > (Main_bMotsCompat ? (16.0 / 9.0) : (21.0 / 9.0)))
+        fake_windowW = fake_windowH * (16.0 / 9.0);
+
+    flex_t upscale  = (flex_t)(fake_windowW / 640.0);
+    flex_t upscale2 = (flex_t)((fake_windowH - (50.0 + (double)video_height * (double)upscale)) / (double)subs_h);
+    flex_t upscale3 = (flex_t)1.0;
+
+    if (upscale2 < (flex_t)1.0)
+    {
+        upscale2 = (flex_t)1.0;
+        if (fake_windowH > 480.0)
+            upscale2 = (flex_t)2.0;
+    }
+    if (upscale2 > upscale)
+        upscale2 = upscale;
+
+    flex_t shift_y = (flex_t)(((double)presentH - fake_windowH) / 2.0);
+    flex_t shift_x = (flex_t)(((double)presentW - fake_windowW) / 2.0);
+
+    flex_t sub_width = (flex_t)640.0 * upscale2;
+    flex_t sub_x = (flex_t)((fake_windowW - (double)sub_width) / 2.0);
+
+    flex_t pause_width = (flex_t)640.0 * upscale3;
+    flex_t pause_x = (flex_t)((fake_windowW - (double)pause_width) / 2.0);
+
+    // Main video view
+    emitFn(0, 50, 640, (flex_t)video_height, shift_x, shift_y + (flex_t)50.0, upscale, 255, 255, 255, 255, userData);
+
+    // Subtitles (black outline + white foreground)
+    if (jkCutscene_dword_55B750)
+    {
+        flex_t sub_dstX = shift_x + sub_x;
+        flex_t sub_dstY = shift_y + (flex_t)fake_windowH - ((flex_t)subs_h * upscale2);
+        emitFn(0, (flex_t)subs_y, 640, (flex_t)subs_h, sub_dstX - 2, sub_dstY,     upscale2, 0, 0, 0, 255, userData);
+        emitFn(0, (flex_t)subs_y, 640, (flex_t)subs_h, sub_dstX + 2, sub_dstY,     upscale2, 0, 0, 0, 255, userData);
+        emitFn(0, (flex_t)subs_y, 640, (flex_t)subs_h, sub_dstX,     sub_dstY - 2, upscale2, 0, 0, 0, 255, userData);
+        emitFn(0, (flex_t)subs_y, 640, (flex_t)subs_h, sub_dstX,     sub_dstY + 2, upscale2, 0, 0, 0, 255, userData);
+        emitFn(0, (flex_t)subs_y, 640, (flex_t)subs_h, sub_dstX,     sub_dstY,     upscale2, 255, 255, 255, 255, userData);
+    }
+
+    // Pause banner
+    emitFn(0, 10, 640, 40, shift_x + pause_x, shift_y, upscale3, 255, 255, 255, 255, userData);
+}
+
+void Video_EmitMenuOrHudSubrects(int presentW, int presentH, int bFixHudScale, int bSkipFullHudQuad, Video_MenuSubrectEmitFn emitFn, void* userData)
+{
+    if (!emitFn)
+        return;
+
+    if (jkCutscene_isRendering)
+    {
+        Video_EmitCutsceneSubrects(presentW, presentH, emitFn, userData);
+        return;
+    }
+
+    if (!jkGame_isDDraw)
+    {
+        if (bSkipFullHudQuad)
+            return;
+        flex_t menuX, menuY, menuW, menuH;
+        Video_GetMenuViewport(presentW, presentH, &menuX, &menuY, &menuW, &menuH);
+        emitFn(0, 0, 640, 480, menuX, menuY, menuW / (flex_t)640.0, 255, 255, 255, 255, userData);
+        return;
+    }
+
+    flex_t srcW = (flex_t)Video_menuBuffer.format.width;
+    flex_t srcH = (flex_t)Video_menuBuffer.format.height;
+    if (srcW < (flex_t)1.0 || srcH < (flex_t)1.0)
+        return;
+
+    if (!bFixHudScale)
+    {
+        if (!bSkipFullHudQuad)
+            emitFn(0, 0, srcW, srcH, 0, 0, (flex_t)0.0, 255, 255, 255, 255, userData);
+        return;
+    }
+
+    int hudVpX, hudVpY, hudVpW, hudVpH;
+    Video_GetGameplayViewport(presentW, presentH, &hudVpX, &hudVpY, &hudVpW, &hudVpH);
+    flex_t hudScale = (flex_t)hudVpH / (flex_t)480.0;
+
+    emitFn(0, 128, srcW, srcH - 256, 0, 128, (flex_t)0.0, 255, 255, 255, 255, userData);
+    emitFn(0, srcH - 64, 64, 64, 0, (flex_t)hudVpH - 64 * hudScale, hudScale, 255, 255, 255, 255, userData);
+    emitFn(srcW - 64, srcH - 64, 64, 64, (flex_t)hudVpW - 64 * hudScale, (flex_t)hudVpH - 64 * hudScale, hudScale, 255, 255, 255, 255, userData);
+    emitFn((srcW / 2) - 128, srcH - 64, 256, 64, ((flex_t)hudVpW / 2) - (128 * hudScale), (flex_t)hudVpH - 64 * hudScale, hudScale, 255, 255, 255, 255, userData);
+
+    flex_t textScale = hudScale;
+    if (jkDev_BMFontHeight > 11)
+        textScale *= (flex_t)11.0 / (flex_t)jkDev_BMFontHeight;
+    flex_t textWidth = srcW - (48 * 2);
+    flex_t textHeight = (flex_t)jkDev_BMFontHeight * (flex_t)5.5;
+    flex_t destTextWidth = textWidth * textScale;
+    emitFn(48, 0, textWidth, textHeight, ((flex_t)hudVpW / 2) - (destTextWidth / 2), 0, textScale, 255, 255, 255, 255, userData);
+    emitFn(srcW - 48, 0, 48, 128, (flex_t)hudVpW - (48 * hudScale), 0, hudScale, 255, 255, 255, 255, userData);
+}
+#endif
+
 #ifdef RDRASTER_SOFTWARE_RENDERER
 tVBuffer* Video_pSwWorldBuffer = NULL;
 int Video_swWorldPresentPending = 0;
@@ -45,6 +319,11 @@ tVBuffer* Video_swEnsureWorldBuffer(void)
 
     int w = Video_pMenuBuffer->format.width;
     int h = Video_pMenuBuffer->format.height;
+    if (Window_resW > 0 && Window_resH > 0)
+    {
+        w = Window_resW;
+        h = Window_resH;
+    }
 
     // Drop the old buffer when the window (and thus the menu buffer) resized.
     if (Video_pSwWorldBuffer != NULL
@@ -158,8 +437,10 @@ void Video_SwitchToGDI()
 
 #ifdef SDL2_RENDER
     rdCanvas_Free(Video_pCanvasOverlayMap);
+    Video_pCanvasOverlayMap = NULL;
 #endif
     rdCanvas_Free(Video_pCanvas);
+    Video_pCanvas = NULL;
     rdClose();
     if ( Video_modeStruct.b3DAccel )
     {
@@ -240,9 +521,11 @@ int Video_camera_related()
     y = 0;
     v10 = 0;
     stdDisplay_VBufferFill(Video_pMenuBuffer, Video_fillColor, 0);
+#if !defined(SDL2_RENDER) && !defined(TARGET_RETRO_HOMEBREW)
     stdDisplay_DDrawGdiSurfaceFlip();
     stdDisplay_ddraw_surface_flip2();
     stdDisplay_VBufferFill(Video_pMenuBuffer, Video_fillColor, 0);
+#endif
     v1 = Video_modeStruct.aViewSizes[Video_modeStruct.viewSizeIdx].xMin;
     v2 = Video_modeStruct.aViewSizes[Video_modeStruct.viewSizeIdx].yMin;
     v11 = v2;
@@ -278,10 +561,21 @@ int Video_camera_related()
     v8 = 2;
     a1a = 2;
     if ( Video_modeStruct.b3DAccel )
+    {
+#ifdef JKM_LIGHTING
+        a1a = Main_bMotsCompat ? 0xAA : 0x2A;
+#else
         a1a = 0x2A;
+#endif
+    }
     if ( !v10 )
         v8 = 3;
     Video_pCanvas = rdCanvas_New(v8, Video_pMenuBuffer, Video_pVbufIdk, x, y, w, h, 6);
+#ifdef SDL2_RENDER
+    if (Video_pCanvasOverlayMap)
+        rdCanvas_Free(Video_pCanvasOverlayMap);
+    Video_pCanvasOverlayMap = rdCanvas_New(2, Video_pOverlayMapBuffer, Video_pOverlayMapBuffer, 0, 0, Video_format.width - 1, Video_format.height - 1, 6);
+#endif
     if ( Video_modeStruct.b3DAccel )
     {
         viewRect.x = x;

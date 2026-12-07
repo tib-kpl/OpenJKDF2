@@ -7,6 +7,7 @@
 #include "Main/jkTouchControls.h"
 
 #include <SDL3/SDL.h>
+#include "Platform/SDL2/stdCaptureUi.h"
 
 #include "jk.h"
 
@@ -717,6 +718,9 @@ LABEL_19:
 
 void stdControl_SetActivation(int a)
 {
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (Window_bRenderProbe) { stdControl_bControlsActive = 0; return; }
+#endif
     extern SDL_Window* displayWindow;
 
     if ( stdControl_bOpen )
@@ -859,6 +863,9 @@ void stdControl_ReadGamepad(int idx) {
 
 void stdControl_ReadControls()
 {
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (stdCapture_IsActive() || Window_bRenderProbe) return;
+#endif
     flex_d_t khz;
 
     if (!stdControl_bControlsActive)
@@ -1078,15 +1085,19 @@ void stdControl_ReadMouse()
         stdControl_curReadTime
     );
 
+    int winPtsW = 640, winPtsH = 480;
+    Window_GetWindowSizePoints(&winPtsW, &winPtsH);
+    (void)winPtsH;
+
     stdControl_aAxes[AXIS_MOUSE_X].dwYoffs = 0;
-    stdControl_aAxes[AXIS_MOUSE_X].uMaxVal = (__int64)(250.0 * (640.0 / Window_screenXSize));
+    stdControl_aAxes[AXIS_MOUSE_X].uMaxVal = (__int64)(250.0 * (640.0 / winPtsW));
     stdControl_aAxes[AXIS_MOUSE_X].uMinVal = -stdControl_aAxes[AXIS_MOUSE_X].uMaxVal;
     stdControl_aAxes[AXIS_MOUSE_X].flags |= 1u;
     stdControl_aAxes[AXIS_MOUSE_X].dwXoffs = (2 * stdControl_aAxes[AXIS_MOUSE_X].uMaxVal + 1) / 2 - stdControl_aAxes[AXIS_MOUSE_X].uMaxVal;
     stdControl_aAxes[AXIS_MOUSE_X].fRangeConversion = 1.0 / (flex_d_t)(stdControl_aAxes[AXIS_MOUSE_X].uMaxVal - stdControl_aAxes[AXIS_MOUSE_X].dwXoffs);
 
     stdControl_aAxes[AXIS_MOUSE_Y].dwYoffs = 0;
-    stdControl_aAxes[AXIS_MOUSE_Y].uMaxVal = (__int64)(200.0 * (480.0 / Window_screenXSize));
+    stdControl_aAxes[AXIS_MOUSE_Y].uMaxVal = (__int64)(200.0 * (480.0 / winPtsW));
     stdControl_aAxes[AXIS_MOUSE_Y].uMinVal = -stdControl_aAxes[AXIS_MOUSE_Y].uMaxVal;
     stdControl_aAxes[AXIS_MOUSE_Y].flags |= 1u;
     stdControl_aAxes[AXIS_MOUSE_Y].dwXoffs = (2 * stdControl_aAxes[AXIS_MOUSE_Y].uMaxVal + 1) / 2 - stdControl_aAxes[AXIS_MOUSE_Y].uMaxVal;
@@ -1134,6 +1145,9 @@ void stdControl_ReadMouse()
 }
 
 void stdControl_ShowSystemKeyboard() {
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (Window_bRenderProbe) return;
+#endif
     extern SDL_Window* displayWindow;
     if (stdControl_bKeyboardBeingShown) {
         return;
@@ -1148,6 +1162,9 @@ void stdControl_ShowSystemKeyboard() {
 }
 
 void stdControl_HideSystemKeyboard() {
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (Window_bRenderProbe) return;
+#endif
     extern SDL_Window* displayWindow;
     if (!stdControl_bKeyboardBeingShown) {
         return;

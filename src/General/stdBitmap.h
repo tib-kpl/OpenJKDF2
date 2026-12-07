@@ -29,6 +29,16 @@ typedef struct stdBitmap
     uint32_t* aTextureIds;
     void** paDataDepthConverted;
 #endif
+#ifdef STD3D_SUPPORTS_HD_ASSETS
+    // Added: optional RGBA8 PNG replacement / standalone RGBA bitmap (menus, HD fonts)
+    uint8_t* pPngRgbaData;
+    int pngWidth;
+    int pngHeight;
+    int pngScale;
+    int bPngLinear;
+    int bPngUploadFailed;
+    uint32_t pngTexId;
+#endif
 } stdBitmap;
 
 typedef struct bitmapHeader
@@ -87,6 +97,10 @@ int stdBitmap_NewEntry(stdBitmap *bitmap, uint32_t numMips, int palFmt, int fiel
 stdBitmap* stdBitmap_LoadPartial(char *fpath, int bCreateDDrawSurface, int gpuMem); // Added
 int stdBitmap_EnsureData(stdBitmap *pBitmap);
 int stdBitmap_UnloadData(stdBitmap* pBitmap);
+
+// Added: RGBA8 PNG standalone bitmap and HD font atlas attachment
+stdBitmap* stdBitmap_NewFromPng(const char* pngPath, int bLinear);
+int stdBitmap_AttachPngFontAtlas(stdBitmap* pBitmap, const char* pngPath);
 
 //static rdTexFormat* (*stdBitmap_ConvertColorFormat)(rdTexFormat *formatTo, stdBitmap *bitmap) = (void*)stdBitmap_ConvertColorFormat_ADDR;
 

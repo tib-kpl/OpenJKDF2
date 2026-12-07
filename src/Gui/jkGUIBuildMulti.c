@@ -39,9 +39,9 @@ int jkGuiBuildMulti_jediRank = 0;
 static jkGuiElement jkGuiBuildMulti_buttons[17] =
 {
   { ELEMENT_TEXT, 0, 5, "GUI_EDIT_CHARACTER", 3, { 240, 20, 400, 40 }, 1, 0, NULL, NULL, NULL, NULL, { 0, 0, 0, 0, 0, { 0, 0, 0, 0 } }, 0 },
-  { ELEMENT_TEXT, 0, 1, NULL, 3, { 240, 60, 400, 30 }, 1, 0, NULL, NULL, NULL, NULL, { 0, 0, 0, 0, 0, { 0, 0, 0, 0 } }, 0 },
+  { ELEMENT_TEXT, 0, 1, NULL, 3,{ 240, 62, 400, 26 }, 1, 0, NULL, NULL, NULL, NULL,{ 0, 0, 0, 0, 0,{ 0, 0, 0, 0 } }, 0 },  // Added: PNG font replacement - prevent overlap with character name glyphs.
   { ELEMENT_TEXT, 0, 0, NULL, 3, { 30, 60, 140, 20 }, 1, 0, NULL, NULL, NULL, NULL, { 0, 0, 0, 0, 0, { 0, 0, 0, 0 } }, 0 },
-  { ELEMENT_TEXT, 0, 2, NULL, 3, { 310, 90, 270, 20 }, 1, 0, NULL, NULL, NULL, NULL, { 0, 0, 0, 0, 0, { 0, 0, 0, 0 } }, 0 },
+  { ELEMENT_TEXT, 0, 2, NULL, 3,{ 310, 88, 270, 24 }, 1, 0, NULL, NULL, NULL, NULL,{ 0, 0, 0, 0, 0,{ 0, 0, 0, 0 } }, 0 },  // Added: PNG font replacement - encompass the full character name glyph height.
   { ELEMENT_PICBUTTON, 105, 0, NULL, 33, { 6, 90, 24, 24 }, 1, 0, NULL, NULL, jkGuiBuildMulti_SaberButtonClicked, NULL, { 0, 0, 0, 0, 0, { 0, 0, 0, 0 } }, 0 },
   { ELEMENT_PICBUTTON, 104, 0, NULL, 34, { 170, 90, 24, 24 }, 1, 0, NULL, NULL, jkGuiBuildMulti_SaberButtonClicked, NULL, { 0, 0, 0, 0, 0, { 0, 0, 0, 0 } }, 0 },
   { ELEMENT_CUSTOM, 0, 0, NULL, 0, { 315, 115, 260, 260 }, 1, 0, NULL, jkGuiBuildMulti_ModelDrawer, NULL, NULL, { 0, 0, 0, 0, 0, { 0, 0, 0, 0 } }, 0 },
@@ -270,9 +270,6 @@ static rdRect jkGuiBuildMulti_rect_5353C8 = {315, 115, 260, 260};
 #define BUILDMULTI_SWITCH_DELAY_MS (10)
 #endif
 
-// Added
-int32_t jkGuiBuildMulti_bRendering = 0;
-
 void jkGuiBuildMulti_StartupEditCharacter()
 {
     jkGui_InitMenu(&jkGuiBuildMulti_menu, jkGui_stdBitmaps[JKGUI_BM_BK_BUILD_MULTI]);
@@ -282,9 +279,6 @@ void jkGuiBuildMulti_ShutdownEditCharacter()
 {
     // Added: clean reset
     jkGuiBuildMulti_jediRank = 0;
-    jkGuiBuildMulti_bRendering = 0;
-
-    ;
 }
 
 rdModel3* jkGuiBuildMulti_ModelLoader(const char *pCharFpath, int unused)
@@ -348,9 +342,6 @@ void jkGuiBuildMulti_ThingInit(char *pModelFpath)
 {
     rdPuppet *pPuppet; // [esp-8h] [ebp-18h]
 
-    int32_t tmp = jkGuiBuildMulti_bRendering; // Added
-    jkGuiBuildMulti_bRendering = 1; // Added
-
     jkGuiBuildMulti_model = rdModel3_Load(pModelFpath);
     jkGuiBuildMulti_thing = rdThing_New(0);
     rdThing_SetModel3(jkGuiBuildMulti_thing, jkGuiBuildMulti_model);
@@ -362,24 +353,14 @@ void jkGuiBuildMulti_ThingInit(char *pModelFpath)
     rdPuppet_PlayTrack(pPuppet, jkGuiBuildMulti_trackNum);
     rdPuppet_SetTrackSpeed(jkGuiBuildMulti_thing->puppet, jkGuiBuildMulti_trackNum, 150.0);
     _memcpy(&jkGuiBuildMulti_matrix, &rdroid_identMatrix34, sizeof(jkGuiBuildMulti_matrix));
-
-    jkGuiBuildMulti_bRendering = tmp; // Added
 }
 
 void jkGuiBuildMulti_ThingCleanup()
 {
-    int32_t tmp = jkGuiBuildMulti_bRendering; // Added
-    jkGuiBuildMulti_bRendering = 1; // Added
-
-    // Added
-    //std3D_PurgeTextureCache();
-
     rdPuppet_RemoveTrack(jkGuiBuildMulti_thing->puppet, jkGuiBuildMulti_trackNum);
     rdKeyframe_Free(jkGuiBuildMulti_keyframe);
     rdThing_Free(jkGuiBuildMulti_thing);
     rdModel3_Free(jkGuiBuildMulti_model);
-
-    jkGuiBuildMulti_bRendering = tmp; // Added
 }
 
 // MOTS altered
@@ -590,15 +571,15 @@ LABEL_32:
                 break;
             case 109:
                 jkPlayer_FixStars();
-                jkGuiBuildMulti_bRendering = 0; // Added
                 if (!Main_bMotsCompat || jkPlayer_personality == 1) {
                     jkGuiForce_Show(1, 1, 0, &jkGuiBuildMulti_waTmp[32], 0, 0);
                 }
                 else {
                     jkGuiForce_Show(0, 1, 0, &jkGuiBuildMulti_waTmp[32], 0, 0);
                 }
-                
-                jkGuiBuildMulti_bRendering = 1; // Added
+                // Added: restore preview camera/colormap if jkGuiForce or nested menus touched rdroid state
+                rdColormap_SetCurrent(&jkGuiBuildMulti_colormap);
+                rdCamera_SetCurrent(jkGuiBuildMulti_pCamera);
                 v16 = 1;
                 break;
         }
@@ -625,11 +606,6 @@ LABEL_32:
     jkGui_SetModeGame();
 
     // Added
-    //std3D_PurgeTextureCache();
-
-    jkGuiBuildMulti_bRendering = 0; // Added
-
-    // Added
     stdBitmap_UnloadData(jkGui_stdBitmaps[JKGUI_BM_BK_BUILD_MULTI]);
 
     return v18;
@@ -638,9 +614,6 @@ LABEL_32:
 int jkGuiBuildMulti_DisplayModel()
 {
     tRasterInfo v1; // [esp+8h] [ebp-4Ch] BYREF
-
-    int32_t tmp = jkGuiBuildMulti_bRendering; // Added
-    jkGuiBuildMulti_bRendering = 1; // Added
 
     rdOpen(0);
     rdColormap_LoadEntry("misc\\cmp\\UIColormap.cmp", &jkGuiBuildMulti_colormap);
@@ -690,8 +663,6 @@ int jkGuiBuildMulti_DisplayModel()
     jkGuiBuildMulti_pModelGun = rdModel3_Load("bryg.3do");
     jkGuiBuildMulti_pThingGun = rdThing_New(0);
     int32_t ret = rdThing_SetModel3(jkGuiBuildMulti_pThingGun, jkGuiBuildMulti_pModelGun);
-
-    jkGuiBuildMulti_bRendering = tmp; // Added
     return ret;
 }
 
@@ -705,25 +676,10 @@ void jkGuiBuildMulti_ModelDrawer(jkGuiElement *pElement, jkGuiMenu *pMenu, tVBuf
     rdVector3 rot; // [esp+10h] [ebp-Ch] BYREF
     flex_t a2a; // [esp+24h] [ebp+8h]
 
-    jkGuiBuildMulti_bRendering = 1;
-
     if ( jkGuiBuildMulti_lastModelDrawMs )
     {
         if ( stdPlatform_GetTimeMsec() - (uint32_t)jkGuiBuildMulti_lastModelDrawMs <= BUILDMULTI_SWITCH_DELAY_MS ) {
-#ifdef STDBITMAP_PARTIAL_LOAD
-            if (pMenu->pBgBitmap) {
-                stdBitmap_EnsureData(pMenu->pBgBitmap);
-            }
-
-            if (pMenu->pBgBitmap && pMenu->pBgBitmap->mipSurfaces[0]) {
-                stdDisplay_VBufferCopy(pVbuf, pMenu->pBgBitmap->mipSurfaces[0], 315u, 115, &jkGuiBuildMulti_rect_5353C8, 0);
-            }
-            else if (pMenu->pTextureOverride) {
-                stdDisplay_VBufferCopy(pVbuf, pMenu->pTextureOverride, 315u, 115, &jkGuiBuildMulti_rect_5353C8, 0);
-            }
-#else
-            stdDisplay_VBufferCopy(pVbuf, pMenu->texture, 315u, 115, &jkGuiBuildMulti_rect_5353C8, 0);
-#endif
+            jkGuiRend_CopyVBuffer(pMenu, &jkGuiBuildMulti_rect_5353C8);
             return;
         }
         jkGuiBuildMulti_ThingCleanup(); // inlined
@@ -788,14 +744,11 @@ void jkGuiBuildMulti_SaberDrawer(jkGuiElement *pElement, jkGuiMenu *pMenu, tVBuf
     if ( rect.height >= bmHeight )
         rect.height = bmHeight;
     stdDisplay_VBufferCopy(pVbuf, *pSabBm->mipSurfaces, pElement->rect.x, pElement->rect.y, &rect, 0);
-    // Added: PNG menu background support
-    // Preserve the lightsaber selector over the PNG background.
-    jkGuiRend_PngMaskSetRect(
-        pElement->rect.x,
-        pElement->rect.y,
-        rect.width,
-        rect.height
-    );
+    // Added: Preserve opaque black backing behind the lightsaber selector over HD PNG backgrounds.
+    {
+        rdRect saberDstRect = { pElement->rect.x, pElement->rect.y, rect.width, rect.height };
+        jkGuiRend_AddOpaqueSubrect(&saberDstRect);
+    }
 }
 
 // MOTS altered
@@ -1095,7 +1048,6 @@ LABEL_8:
         }
     }
     while ( v3 );
-    jkGuiBuildMulti_bRendering = 0; // Added
     jkGuiRend_DarrayFree(&darr);
     jkGui_SetModeGame();
     return v9;

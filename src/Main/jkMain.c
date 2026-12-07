@@ -1650,36 +1650,38 @@ void jkMain_FixRes()
     if (!jkGame_isDDraw)
         return;
     
-    uint32_t newW = Window_xSize;
-    uint32_t newH = Window_ySize;
+    int presentW = 640, presentH = 480;
+    stdDisplay_GetPresentSize(&presentW, &presentH);
+    uint32_t newW = (uint32_t)presentW;
+    uint32_t newH = (uint32_t)presentH;
 
-    //if (jkGame_isDDraw)
-    {
-        newW = (uint32_t)((flex_t)Window_xSize * ((480.0*2.0)/Window_ySize));
-        newH = 480*2;
-    }
+#ifdef SDL2_RENDER
+    // Added: size HUD/menu buffer from gameplay resolution aspect so HUD/console pixels stay 1:1
+    Window_GetMenuBufferSize(1, &newW, &newH);
+#else
+    newW = (uint32_t)((flex_t)presentW * ((480.0*2.0)/presentH));
+    newH = 480*2;
 
-    if (newW > Window_xSize)
+    if (newW > (uint32_t)presentW)
     {
-        newW = Window_xSize;
-        newH = Window_ySize;
+        newW = (uint32_t)presentW;
+        newH = (uint32_t)presentH;
     }
 
     if (newW < 640)
         newW = 640;
     if (newH < 480)
         newH = 480;
+#endif
 
 #ifdef TARGET_DREAMCAST
     newW = 640;
     newH = 480;
 #endif
 
-    Video_modeStruct.viewSizeIdx = 0;
-    Video_modeStruct.aViewSizes[Video_modeStruct.viewSizeIdx].xMin = 0;
-    Video_modeStruct.aViewSizes[Video_modeStruct.viewSizeIdx].yMin = 0;
-    Video_modeStruct.aViewSizes[Video_modeStruct.viewSizeIdx].xMax = newW / 2;
-    Video_modeStruct.aViewSizes[Video_modeStruct.viewSizeIdx].yMax = newH / 2;
+    if (Video_modeStruct.viewSizeIdx > 0xAu)
+        Video_modeStruct.viewSizeIdx = 9;
+    jkGame_PrecalcViewSizes(newW, newH, Video_modeStruct.aViewSizes);
     
     stdDisplay_pCurVideoMode->format.width = newW;
     stdDisplay_pCurVideoMode->format.height = newH;
@@ -1687,14 +1689,12 @@ void jkMain_FixRes()
     stdDisplay_pCurVideoMode->format.rowWidth = newW;
     stdDisplay_pCurVideoMode->format.rowSize = newW;
     
-    Video_menuBuffer.format.rowWidth = newW;
-    Video_otherBuf.format.rowWidth = newW;
-    Video_menuBuffer.format.rowSize = newW;
-    Video_otherBuf.format.rowSize = newW;
-    Video_menuBuffer.format.width = newW;
-    Video_otherBuf.format.width = newW;
-    Video_menuBuffer.format.height = newH;
-    Video_otherBuf.format.height = newH;
+    // Added: resize VBuffers via stdDisplay so backing surfaces, strides, and GPU state stay synced
+    stdDisplay_VBufferResize(&Video_menuBuffer, newW, newH);
+    stdDisplay_VBufferResize(&Video_otherBuf, newW, newH);
+#if defined(SDL2_RENDER)
+    stdDisplay_VBufferResize(&Video_overlayMapBuffer, newW, newH);
+#endif
     
     _memcpy(&Video_format, &stdDisplay_pCurVideoMode->format, sizeof(tRasterInfo));
     _memcpy(&Video_format2, &stdDisplay_pCurVideoMode->format, sizeof(tRasterInfo));
@@ -1711,9 +1711,11 @@ void jkMain_FixRes()
     jkHudInv_Close();
     sithCamera_Close();
     rdCanvas_Free(Video_pCanvas);
+    Video_pCanvas = NULL;
 
 #if defined(SDL2_RENDER)
     rdCanvas_Free(Video_pCanvasOverlayMap);
+    Video_pCanvasOverlayMap = NULL;
 #endif
 
     jkHudInv_LoadItemRes();
@@ -1723,12 +1725,8 @@ void jkMain_FixRes()
         jkHudCameraView_Open();
     }
     jkDev_Open();
-    
-    Video_pCanvas = rdCanvas_New(2, Video_pMenuBuffer, Video_pVbufIdk, 0, 0, newW, newH, 6);
-#if defined(SDL2_RENDER)
-    Video_pCanvasOverlayMap = rdCanvas_New(2, Video_pOverlayMapBuffer, Video_pOverlayMapBuffer, 0, 0, newW, newH, 6);
-#endif
-    sithCamera_Open(Video_pCanvas, stdDisplay_pCurVideoMode->widthMaybe);
+
+    Video_camera_related();
 }
 
 int jkMain_SetVideoMode()
@@ -1756,31 +1754,39 @@ int jkMain_SetVideoMode()
     sithControl_Open();
     sithRender_SetExtraThingRenderFunc(jkPlayer_renderSaberWeaponMesh);
 
-    uint32_t newW = Window_xSize;
-    uint32_t newH = Window_ySize;
+    int presentW = 640, presentH = 480;
+    stdDisplay_GetPresentSize(&presentW, &presentH);
+    uint32_t newW = (uint32_t)presentW;
+    uint32_t newH = (uint32_t)presentH;
 
-    //if (jkGame_isDDraw)
-    {
-        newW = (uint32_t)((flex_t)Window_xSize * ((480.0*2.0)/Window_ySize));
-        newH = 480*2;
-    }
+#ifdef SDL2_RENDER
+    // Added: size HUD/menu buffer from gameplay resolution aspect so HUD/console pixels stay 1:1
+    Window_GetMenuBufferSize(1, &newW, &newH);
+#else
+    newW = (uint32_t)((flex_t)presentW * ((480.0*2.0)/presentH));
+    newH = 480*2;
 
-    if (newW > Window_xSize)
+    if (newW > (uint32_t)presentW)
     {
-        newW = Window_xSize;
-        newH = Window_ySize;
+        newW = (uint32_t)presentW;
+        newH = (uint32_t)presentH;
     }
 
     if (newW < 640)
         newW = 640;
     if (newH < 480)
         newH = 480;
+#endif
 
-    Video_modeStruct.viewSizeIdx = 0;
-    Video_modeStruct.aViewSizes[Video_modeStruct.viewSizeIdx].xMin = 0;
-    Video_modeStruct.aViewSizes[Video_modeStruct.viewSizeIdx].yMax = 0;
-    Video_modeStruct.aViewSizes[Video_modeStruct.viewSizeIdx].xMax = newW / 2;
-    Video_modeStruct.aViewSizes[Video_modeStruct.viewSizeIdx].yMax = newH / 2;
+#ifdef TARGET_DREAMCAST
+    newW = 640;
+    newH = 480;
+#endif
+
+    Video_modeStruct.b3DAccel = 1;
+    if (Video_modeStruct.viewSizeIdx > 0xAu)
+        Video_modeStruct.viewSizeIdx = 9;
+    jkGame_PrecalcViewSizes(newW, newH, Video_modeStruct.aViewSizes);
 
     stdDisplay_pCurVideoMode->format.width = newW;
     stdDisplay_pCurVideoMode->format.height = newH;
@@ -1788,14 +1794,12 @@ int jkMain_SetVideoMode()
     stdDisplay_pCurVideoMode->format.rowWidth = newW;
     stdDisplay_pCurVideoMode->format.rowSize = newW;
     
-    Video_menuBuffer.format.rowWidth = newW;
-    Video_otherBuf.format.rowWidth = newW;
-    Video_menuBuffer.format.rowSize = newW;
-    Video_otherBuf.format.rowSize = newW;
-    Video_menuBuffer.format.width = newW;
-    Video_otherBuf.format.width = newW;
-    Video_menuBuffer.format.height = newH;
-    Video_otherBuf.format.height = newH;
+    // Added: resize VBuffers via stdDisplay so backing surfaces, strides, and GPU state stay synced
+    stdDisplay_VBufferResize(&Video_menuBuffer, newW, newH);
+    stdDisplay_VBufferResize(&Video_otherBuf, newW, newH);
+#if defined(SDL2_RENDER)
+    stdDisplay_VBufferResize(&Video_overlayMapBuffer, newW, newH);
+#endif
     
     _memcpy(&Video_format, &stdDisplay_pCurVideoMode->format, sizeof(tRasterInfo));
     _memcpy(&Video_format2, &stdDisplay_pCurVideoMode->format, sizeof(tRasterInfo));
@@ -1823,29 +1827,12 @@ int jkMain_SetVideoMode()
     jkDev_Open();
     
     rdroid_curAcceleration = 1;
-    Video_pCanvas = rdCanvas_New(2, Video_pMenuBuffer, Video_pVbufIdk, 0, 0, newW, newH, 6);
-#if defined(SDL2_RENDER)
-    Video_pCanvasOverlayMap = rdCanvas_New(2, Video_pOverlayMapBuffer, Video_pOverlayMapBuffer, 0, 0, newW, newH, 6);
-#endif
-#ifdef JKM_LIGHTING
-    if (Main_bMotsCompat) {
-        sithRender_SetRenderFlags(0xaa);
-    }
-    else {
-        sithRender_SetRenderFlags(0x2a);
-    }
-#else
-    sithRender_SetRenderFlags(0x2a);
-#endif
-    sithRender_SetGeoMode(Video_modeStruct.geoMode);
-    sithRender_SetLightingMode(Video_modeStruct.lightMode);
-    sithRender_SetTexMode(Video_modeStruct.texMode);
-    sithCamera_Open(Video_pCanvas, stdDisplay_pCurVideoMode->widthMaybe);
+    Video_camera_related();
 
+    jkGame_isDDraw = 1; // Added: mark gameplay active before stdDisplay_SetMode so menu buffer uses gameplay aspect
     stdDisplay_SetMode(0, 0, 0);
 
     Video_bOpened = 1;
-    jkGame_isDDraw = 1;
     return 1;
 }
 #endif

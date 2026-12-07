@@ -75,3 +75,46 @@ intptr_t std3D_GetRenderList()
 {
     return std3D_renderList;
 }
+
+const std3DCaps* std3D_GetCaps(void)
+{
+    static std3DCaps std3D_caps = { 0, 0, 0, 0, 256 };
+    std3D_caps.maxTexSize = (std3D_gpuMaxTexSizeMaybe > 0) ? std3D_gpuMaxTexSizeMaybe : 256;
+    return &std3D_caps;
+}
+
+uint32_t std3D_SyncVBuffer(tVBuffer* pVBuf)
+{
+    (void)pVBuf;
+    return 0;
+}
+
+void std3D_ReleaseVBuffer(tVBuffer* pVBuf)
+{
+    (void)pVBuf;
+}
+
+int std3D_HasOffscreenCanvas(void)
+{
+    return 0;
+}
+
+void std3D_SetOffscreenCanvas(rdCanvas* pCanvas)
+{
+    (void)pCanvas;
+}
+
+void std3D_RecordVBufferComposite(tVBuffer* pDst, tVBuffer* pSrc, int dstX, int dstY, const rdRect* pSrcRect)
+{
+    (void)pDst;
+    (void)pSrc;
+    (void)dstX;
+    (void)dstY;
+    (void)pSrcRect;
+}
+
+void std3D_InvalidateVBufferComposite(tVBuffer* pDst, const rdRect* pOverwriteRect)
+{
+    (void)pDst;
+    (void)pOverwriteRect;
+}

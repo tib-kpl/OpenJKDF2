@@ -7,6 +7,7 @@
 #include "Win95/Video.h"
 #include "World/sithWorld.h"
 #include "Engine/rdColormap.h"
+#include "Engine/rdroid.h"
 #include "Main/jkGame.h"
 #include "Gui/jkGUIRend.h"
 #include "World/jkPlayer.h"
@@ -20,6 +21,11 @@
 #include <stdlib.h>
 #include "Platform/GL/shader_utils.h"
 #include "Platform/GL/jkgm.h"
+#include "Platform/GL/std3D_readback.h"
+#if defined(OPENJKDF2_ENABLE_CAPTURE) && defined(TARGET_CAN_JKGM) && !defined(TARGET_IOS) && !defined(TARGET_ANDROID) && !defined(ARCH_WASM)
+#include "Main/stdCapture.h"
+#include "Platform/GL/render_probe_output.h"
+#endif
 
 #include "SDL2_helper.h"
 #include "General/stdString.h"
@@ -83,6 +89,10 @@ typedef struct std3DFramebuffer
     std3DIntermediateFbo window;
     std3DIntermediateFbo main;
 
+    // Added: Processed multiplayer character preview framebuffer.
+    std3DIntermediateFbo characterPreview;
+    int characterPreviewReady;
+
     int enable_extra;
     std3DIntermediateFbo blur1;
     std3DIntermediateFbo blur2;
@@ -104,6 +114,9 @@ std3DFramebuffer std3D_framebuffers[2];
 std3DFramebuffer *std3D_pFb = NULL;
 
 static bool has_initted = false;
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+static int std3D_probeDrawBloom = 0, std3D_probeDrawSSAO = 0;
+#endif
 
 static void* last_overlay = NULL;
 
@@ -127,15 +140,8 @@ extern float jkSaber_rgbBlue;
 
 GLint programMenu_attribute_coord3d, programMenu_attribute_v_color, programMenu_attribute_v_uv, programMenu_attribute_v_norm;
 GLint programMenu_uniform_mvp, programMenu_uniform_tex, programMenu_uniform_displayPalette;
-
-// PNG menu background support
-static GLint programMenu_uniform_pngBackground;
-static GLint programMenu_uniform_pngMask;
-static GLint programMenu_uniform_usePngBackground;
-static GLint programMenu_uniform_pngUvScale;
-static GLint programMenu_uniform_pngFullscreen;
-static GLint programMenu_uniform_pngCropScale;
-static GLint programMenu_uniform_pngCharacterPreview;
+static GLint programMenu_uniform_rgbaMode;
+static GLint programMenu_uniform_menuBilinear;
 
 std3DSimpleTexStage std3D_uiProgram;
 std3DSimpleTexStage std3D_texFboStage;
@@ -145,12 +151,12 @@ std3DSimpleTexStage std3D_ssaoMixStage;
 
 GLuint blank_tex, blank_tex_white;
 
-// PNG menu background support
-static GLuint std3D_pngMenuTexture = 0;
-static int std3D_pngMenuWidth = 0;
-static int std3D_pngMenuHeight = 0;
-static char std3D_pngMenuCurrentPath[256] = { 0 };
-static GLuint std3D_pngMenuMaskTexture = 0;
+#ifdef STD3D_SUPPORTS_HD_ASSETS
+// Added: Track stdBitmaps with uploaded RGBA PNG textures so GL teardown resets them cleanly.
+#define STD3D_MAX_PNG_BITMAPS 128
+static stdBitmap* std3D_aPngBitmaps[STD3D_MAX_PNG_BITMAPS] = {0};
+static size_t std3D_numPngBitmaps = 0;
+#endif
 
 void* blank_data = NULL, *blank_data_white = NULL;
 GLuint worldpal_texture;
@@ -198,7 +204,24 @@ GLushort* menu_data_elements = NULL;
 GLuint menu_vbo_all;
 GLuint menu_ibo_triangle;
 
-extern int jkGuiBuildMulti_bRendering;
+// Added: dedicated offscreen sub-canvas framebuffer and VBuffer composite state
+typedef struct std3DVBufferComposite
+{
+    tVBuffer* pDst;
+    tVBuffer* pSrc;
+    rdRect dstRect;
+    rdRect srcRect;
+    int bValid;
+} std3DVBufferComposite;
+
+static std3DFramebuffer std3D_offscreenFb;
+static std3DFramebuffer* std3D_pSavedFb = NULL;
+static rdCanvas* std3D_pOffscreenCanvas = NULL;
+static int32_t std3D_offscreenCanvasW = 0;
+static int32_t std3D_offscreenCanvasH = 0;
+static std3DVBufferComposite std3D_menuOffscreenComposite = {0};
+
+static void std3D_ResolveOffscreenFb(std3DFramebuffer* pFb, int32_t logicalW);
 
 int std3D_bInitted = 0;
 rdColormap std3D_ui_colormap;
@@ -206,6 +229,9 @@ int std3D_bReinitHudElements = 0;
 
 void std3D_generateIntermediateFbo(int32_t width, int32_t height, std3DIntermediateFbo* pFbo, int isFloat)
 {
+    if (width < 1) width = 1;
+    if (height < 1) height = 1;
+
     // Generate the framebuffer
     memset(pFbo, 0, sizeof(*pFbo));
 
@@ -376,11 +402,13 @@ void std3D_generateFramebuffer(int32_t width, int32_t height, std3DFramebuffer* 
     pFb->main.iw = pFb->w;
     pFb->main.ih = pFb->h;
 
+    int presentW = 640, presentH = 480;
+    stdDisplay_GetPresentSize(&presentW, &presentH);
     pFb->window.fbo = std3D_windowFbo;
-    pFb->window.w = Window_xSize;
-    pFb->window.h = Window_ySize;
-    pFb->window.iw = Window_xSize;
-    pFb->window.ih = Window_ySize;
+    pFb->window.w = presentW;
+    pFb->window.h = presentH;
+    pFb->window.iw = presentW;
+    pFb->window.ih = presentH;
 }
 
 void std3D_deleteFramebuffer(std3DFramebuffer* pFb)
@@ -391,6 +419,7 @@ void std3D_deleteFramebuffer(std3DFramebuffer* pFb)
     glDeleteTextures(1, &pFb->tex2);
     glDeleteTextures(1, &pFb->tex3);
     glDeleteRenderbuffers(1, &pFb->rbo);
+    std3D_deleteIntermediateFbo(&pFb->characterPreview);  // Added: Release the processed multiplayer character preview framebuffer.
 
     std3D_deleteIntermediateFbo(&pFb->blur1);
     std3D_deleteIntermediateFbo(&pFb->blur2);
@@ -501,8 +530,8 @@ int init_resources()
 
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &std3D_windowFbo);
 
-    int32_t tex_w = Window_xSize;
-    int32_t tex_h = Window_ySize;
+    int32_t tex_w = 640, tex_h = 480;
+    stdDisplay_GetPresentSize(&tex_w, &tex_h);
 
     std3D_generateFramebuffer(tex_w, tex_h, &std3D_framebuffers[0]);
     std3D_generateFramebuffer(tex_w, tex_h, &std3D_framebuffers[1]);
@@ -555,28 +584,11 @@ int init_resources()
     programMenu_uniform_mvp = std3D_tryFindUniform(programMenu, "mvp");
     programMenu_uniform_tex = std3D_tryFindUniform(programMenu, "tex");
     programMenu_uniform_displayPalette = std3D_tryFindUniform(programMenu, "displayPalette");
-
-    // PNG menu background support
-    programMenu_uniform_pngBackground =
-        std3D_tryFindUniform(programMenu, "pngMenuBackground");
-
-    programMenu_uniform_pngMask =
-        std3D_tryFindUniform(programMenu, "pngMenuMask");
-
-    programMenu_uniform_usePngBackground =
-        std3D_tryFindUniform(programMenu, "usePngMenuBackground");
-
-    programMenu_uniform_pngUvScale =
-        std3D_tryFindUniform(programMenu, "pngMenuUvScale");
-
-    programMenu_uniform_pngFullscreen =
-        std3D_tryFindUniform(programMenu, "pngMenuFullscreen");
-
-    programMenu_uniform_pngCropScale =
-        std3D_tryFindUniform(programMenu, "pngMenuCropScale");
-
-    programMenu_uniform_pngCharacterPreview =
-        std3D_tryFindUniform(programMenu, "pngMenuCharacterPreview");
+    // Added: Support both updated menu_f.glsl ("rgbaMode") and older extracted menu_f.glsl ("pngFontRendering").
+    programMenu_uniform_rgbaMode = glGetUniformLocation(programMenu, "rgbaMode");
+    if (programMenu_uniform_rgbaMode < 0)
+        programMenu_uniform_rgbaMode = glGetUniformLocation(programMenu, "pngFontRendering");
+    programMenu_uniform_menuBilinear = glGetUniformLocation(programMenu, "menuBilinear");
     
     // Blank texture
     glGenTextures(1, &blank_tex);
@@ -726,6 +738,12 @@ int std3D_Startup()
     memset(&std3D_ui_colormap, 0, sizeof(std3D_ui_colormap));
     rdColormap_LoadEntry("misc\\cmp\\UIColormap.cmp", &std3D_ui_colormap);
 
+    std3D_pSavedFb = NULL;
+    std3D_pOffscreenCanvas = NULL;
+    std3D_offscreenCanvasW = 0;
+    std3D_offscreenCanvasH = 0;
+    memset(&std3D_menuOffscreenComposite, 0, sizeof(std3D_menuOffscreenComposite));
+
     std3D_bReinitHudElements = 1;
 
     std3D_bInitted = 1;
@@ -744,35 +762,264 @@ void std3D_Shutdown()
     std3D_bInitted = 0;
 }
 
+// Added: VBuffer GPU surface sync/release hooks
+uint32_t std3D_SyncVBuffer(tVBuffer* pVBuf)
+{
+    if (Main_bHeadless || !pVBuf)
+        return 0;
+
+    const uint8_t* pPixels = (const uint8_t*)stdDisplay_VBufferGetPixels(pVBuf);
+    int w = (int)pVBuf->format.width;
+    int h = (int)pVBuf->format.height;
+    if (!pPixels || w <= 0 || h <= 0)
+        return 0;
+
+    uint32_t bpp = pVBuf->format.format.bpp ? pVBuf->format.format.bpp : 8;
+    uint32_t bytesPerPixel = (bpp == 16) ? 2 : 1;
+    uint32_t rowPixels = pVBuf->format.rowSize / bytesPerPixel;
+    if (rowPixels < (uint32_t)w)
+        rowPixels = (uint32_t)w;
+
+    GLint internalFmt = (bpp == 16) ? GL_RGB8 : GL_R8;
+    GLenum uploadFmt = (bpp == 16) ? GL_RGB : GL_RED;
+    GLenum uploadType = (bpp == 16) ? GL_UNSIGNED_SHORT_5_6_5_REV : GL_UNSIGNED_BYTE;
+
+    GLuint texId = (GLuint)pVBuf->gpuHandle;
+    if (texId == 0 || pVBuf->gpuWidth != (uint32_t)w || pVBuf->gpuHeight != (uint32_t)h)
+    {
+        if (texId == 0)
+            glGenTextures(1, &texId);
+
+        glBindTexture(GL_TEXTURE_2D, texId);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)rowPixels);
+        glTexImage2D(GL_TEXTURE_2D, 0, internalFmt, w, h, 0, uploadFmt, uploadType, pPixels);
+        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+
+        pVBuf->gpuHandle = (uintptr_t)texId;
+        pVBuf->gpuWidth = (uint32_t)w;
+        pVBuf->gpuHeight = (uint32_t)h;
+        stdDisplay_VBufferClearDirty(pVBuf);
+        return (uint32_t)texId;
+    }
+
+    if (pVBuf->bDirty || pVBuf->dirtyGen != pVBuf->gpuSyncedGen)
+    {
+        int dx = 0, dy = 0, dw = w, dh = h;
+        if (pVBuf->bDirty && pVBuf->dirtyRect.width > 0 && pVBuf->dirtyRect.height > 0)
+        {
+            dx = pVBuf->dirtyRect.x;
+            dy = pVBuf->dirtyRect.y;
+            dw = pVBuf->dirtyRect.width;
+            dh = pVBuf->dirtyRect.height;
+            if (dx < 0) { dw += dx; dx = 0; }
+            if (dy < 0) { dh += dy; dy = 0; }
+            if (dx + dw > w) dw = w - dx;
+            if (dy + dh > h) dh = h - dy;
+        }
+
+        if (dw > 0 && dh > 0)
+        {
+            const uint8_t* pSub = pPixels + (size_t)dy * pVBuf->format.rowSize + (size_t)dx * bytesPerPixel;
+            glBindTexture(GL_TEXTURE_2D, texId);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)rowPixels);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, dx, dy, dw, dh, uploadFmt, uploadType, pSub);
+            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        }
+        stdDisplay_VBufferClearDirty(pVBuf);
+    }
+
+    return (uint32_t)texId;
+}
+
+void std3D_ReleaseVBuffer(tVBuffer* pVBuf)
+{
+    if (!pVBuf)
+        return;
+
+    if (std3D_menuOffscreenComposite.bValid &&
+        (pVBuf == std3D_menuOffscreenComposite.pDst || pVBuf == std3D_menuOffscreenComposite.pSrc))
+    {
+        memset(&std3D_menuOffscreenComposite, 0, sizeof(std3D_menuOffscreenComposite));
+    }
+
+    if (pVBuf->gpuHandle != 0 && has_initted && !Main_bHeadless)
+    {
+        GLuint texId = (GLuint)pVBuf->gpuHandle;
+        glDeleteTextures(1, &texId);
+    }
+
+    pVBuf->gpuHandle = 0;
+    pVBuf->gpuWidth = 0;
+    pVBuf->gpuHeight = 0;
+    pVBuf->gpuSyncedGen = 0;
+}
+
+const std3DCaps* std3D_GetCaps(void)
+{
+    static std3DCaps caps;
+    if (Main_bHeadless)
+    {
+        caps.bHasOffscreenFbo = 0;
+        caps.bHasShaderPalette = 0;
+        caps.bHasRgbaTextures = 0;
+        caps.bHasReadback = 0;
+        caps.maxTexSize = 0;
+        return &caps;
+    }
+
+    caps.bHasOffscreenFbo = 1;
+    caps.bHasShaderPalette = 1;
+    caps.bHasRgbaTextures = 1;
+    caps.bHasReadback = 1;
+    if (has_initted)
+    {
+        GLint maxTexSize = 4096;
+        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTexSize);
+        caps.maxTexSize = (maxTexSize > 0) ? (int)maxTexSize : 4096;
+    }
+    else if (caps.maxTexSize <= 0)
+    {
+        caps.maxTexSize = 4096;
+    }
+    return &caps;
+}
+
+int std3D_HasOffscreenCanvas(void)
+{
+    return std3D_GetCaps()->bHasOffscreenFbo;
+}
+
+void std3D_SetOffscreenCanvas(rdCanvas* pCanvas)
+{
+    std3D_pOffscreenCanvas = pCanvas;
+    if (pCanvas)
+    {
+        int32_t w = pCanvas->widthMinusOne - pCanvas->xStart + 1;
+        int32_t h = pCanvas->heightMinusOne - pCanvas->yStart + 1;
+        std3D_offscreenCanvasW = (w > 0) ? w : 1;
+        std3D_offscreenCanvasH = (h > 0) ? h : 1;
+    }
+    else
+    {
+        std3D_offscreenCanvasW = 0;
+        std3D_offscreenCanvasH = 0;
+    }
+}
+
+void std3D_RecordVBufferComposite(tVBuffer* pDst, tVBuffer* pSrc, int dstX, int dstY, const rdRect* pSrcRect)
+{
+    if (pDst != &Video_menuBuffer || !pSrc || !pSrcRect || pSrcRect->width <= 0 || pSrcRect->height <= 0)
+        return;
+
+    std3D_menuOffscreenComposite.pDst = pDst;
+    std3D_menuOffscreenComposite.pSrc = pSrc;
+    std3D_menuOffscreenComposite.dstRect.x = dstX;
+    std3D_menuOffscreenComposite.dstRect.y = dstY;
+    std3D_menuOffscreenComposite.dstRect.width = pSrcRect->width;
+    std3D_menuOffscreenComposite.dstRect.height = pSrcRect->height;
+    std3D_menuOffscreenComposite.srcRect = *pSrcRect;
+    std3D_menuOffscreenComposite.bValid = 1;
+}
+
+void std3D_InvalidateVBufferComposite(tVBuffer* pDst, const rdRect* pOverwriteRect)
+{
+    if (!std3D_menuOffscreenComposite.bValid || pDst != std3D_menuOffscreenComposite.pDst)
+        return;
+
+    if (!pOverwriteRect)
+    {
+        memset(&std3D_menuOffscreenComposite, 0, sizeof(std3D_menuOffscreenComposite));
+        return;
+    }
+
+    const rdRect* pComp = &std3D_menuOffscreenComposite.dstRect;
+    if (pOverwriteRect->x <= pComp->x &&
+        pOverwriteRect->y <= pComp->y &&
+        pOverwriteRect->x + pOverwriteRect->width >= pComp->x + pComp->width &&
+        pOverwriteRect->y + pOverwriteRect->height >= pComp->y + pComp->height)
+    {
+        memset(&std3D_menuOffscreenComposite, 0, sizeof(std3D_menuOffscreenComposite));
+    }
+}
+
 void std3D_FreeResources()
 {
     std3D_PurgeEntireTextureCache();
 
-    if (std3D_pngMenuTexture)
+    // Purge all cached UI/HUD/QuakeConsole stdBitmap textures so they re-upload cleanly in a recreated GL context.
+    for (int i = 0; i < STD3D_MAX_TEXTURES; i++)
     {
-        glDeleteTextures(1, &std3D_pngMenuTexture);
-        std3D_pngMenuTexture = 0;
+        stdBitmap* tex = std3D_aUIBitmaps[i];
+        if (!tex) continue;
+        int texId = std3D_aUITextures[i];
+        for (int j = 0; j < tex->numMips; j++)
+        {
+            if (tex->aTextureIds && tex->aTextureIds[j] == texId) {
+                std3D_PurgeUIEntry(i, j);
+                break;
+            }
+        }
+        std3D_aUIBitmaps[i] = NULL;
+        std3D_aUITextures[i] = 0;
     }
 
-    if (std3D_pngMenuMaskTexture)
-    {
-        glDeleteTextures(1, &std3D_pngMenuMaskTexture);
-        std3D_pngMenuMaskTexture = 0;
-    }
+    std3D_ReleaseVBuffer(&Video_menuBuffer);
+    std3D_ReleaseVBuffer(&Video_overlayMapBuffer);
+#ifdef RDRASTER_SOFTWARE_RENDERER
+    if (Video_pSwWorldBuffer)
+        std3D_ReleaseVBuffer(Video_pSwWorldBuffer);
+#endif
 
-    std3D_pngMenuWidth = 0;
-    std3D_pngMenuHeight = 0;
-    std3D_pngMenuCurrentPath[0] = '\0';
+#ifdef STD3D_SUPPORTS_HD_ASSETS
+    for (size_t i = 0; i < std3D_numPngBitmaps; i++)
+    {
+        stdBitmap* pBmp = std3D_aPngBitmaps[i];
+        if (pBmp)
+        {
+            if (pBmp->pngTexId)
+            {
+                GLuint tex = (GLuint)pBmp->pngTexId;
+                glDeleteTextures(1, &tex);
+                pBmp->pngTexId = 0;
+            }
+            pBmp->bPngUploadFailed = 0;
+        }
+        std3D_aPngBitmaps[i] = NULL;
+    }
+    std3D_numPngBitmaps = 0;
+#endif
 
     glDeleteProgram(programDefault);
     glDeleteProgram(programMenu);
+    glDeleteProgram(std3D_uiProgram.program);
+    glDeleteProgram(std3D_texFboStage.program);
+    glDeleteProgram(std3D_blurStage.program);
+    glDeleteProgram(std3D_ssaoStage.program);
+    glDeleteProgram(std3D_ssaoMixStage.program);
     std3D_deleteFramebuffer(&std3D_framebuffers[0]);
     std3D_deleteFramebuffer(&std3D_framebuffers[1]);
+    std3D_deleteFramebuffer(&std3D_offscreenFb);
+    memset(&std3D_offscreenFb, 0, sizeof(std3D_offscreenFb));
+    std3D_pSavedFb = NULL;
+    std3D_pOffscreenCanvas = NULL;
+    std3D_offscreenCanvasW = 0;
+    std3D_offscreenCanvasH = 0;
+    memset(&std3D_menuOffscreenComposite, 0, sizeof(std3D_menuOffscreenComposite));
     glDeleteTextures(1, &blank_tex);
     glDeleteTextures(1, &blank_tex_white);
     glDeleteTextures(1, &worldpal_texture);
     glDeleteTextures(1, &worldpal_lights_texture);
     glDeleteTextures(1, &displaypal_texture);
+    glDeleteTextures(1, &tiledrand_texture);
     if (blank_data)
         jkgm_aligned_free(blank_data);
     if (blank_data_white)
@@ -812,6 +1059,7 @@ void std3D_FreeResources()
     glDeleteBuffers(1, &world_ibo_triangle);
 
     glDeleteBuffers(1, &menu_vbo_all);
+    glDeleteBuffers(1, &menu_ibo_triangle);
 
     std3D_bReinitHudElements = 1;
 
@@ -829,25 +1077,67 @@ int std3D_StartScene()
     {
         if (!init_resources()) {
             stdPlatform_Printf("std3D: Failed to init resources, exiting...");
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+            if (Window_bRenderProbe) fprintf(stderr,"RENDERPROBE_FAILED OpenGL resource initialization\n");
+            else
+#endif
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error", "Failed to init resources, exiting...", NULL);
             exit(-1);
         }
     }
     
     rendered_tris = 0;
-    
-    std3D_swapFramebuffers();
-    
-    double supersample_level = jkPlayer_ssaaMultiple; // Can also be set lower
-    int32_t tex_w = (int32_t)((double)Window_xSize * supersample_level);
-    int32_t tex_h = (int32_t)((double)Window_ySize * supersample_level);
 
-    if (tex_w != std3D_pFb->w || tex_h != std3D_pFb->h 
-        || (!(std3D_pFb->enable_extra & 1) && jkPlayer_enableBloom)
-        || (!(std3D_pFb->enable_extra & 2) && jkPlayer_enableSSAO))
+    int presentW = 640, presentH = 480;
+    stdDisplay_GetPresentSize(&presentW, &presentH);
+
+    if (std3D_pOffscreenCanvas)
     {
-        std3D_deleteFramebuffer(std3D_pFb);
-        std3D_generateFramebuffer(tex_w, tex_h, std3D_pFb);
+        std3D_pSavedFb = std3D_pFb;
+        std3D_pFb = &std3D_offscreenFb;
+        std3D_pFb->characterPreviewReady = 0;
+
+        double offscreenScale = ((double)presentH / 480.0) * (double)jkPlayer_ssaaMultiple;
+        if (offscreenScale < 1.0)
+            offscreenScale = 1.0;
+
+        int32_t tex_w = (int32_t)((double)std3D_offscreenCanvasW * offscreenScale);
+        int32_t tex_h = (int32_t)((double)std3D_offscreenCanvasH * offscreenScale);
+        if (tex_w < 1) tex_w = 1;
+        if (tex_h < 1) tex_h = 1;
+
+        if (!std3D_pFb->fbo || tex_w != std3D_pFb->w || tex_h != std3D_pFb->h
+            || (!(std3D_pFb->enable_extra & 1) && jkPlayer_enableBloom))
+        {
+            if (std3D_pFb->fbo)
+                std3D_deleteFramebuffer(std3D_pFb);
+            std3D_generateFramebuffer(tex_w, tex_h, std3D_pFb);
+        }
+    }
+    else
+    {
+        std3D_swapFramebuffers();
+
+        double supersample_level = jkPlayer_ssaaMultiple; // Can also be set lower
+        int32_t base_w = presentW, base_h = presentH;
+        Video_GetSceneRenderSize(&base_w, &base_h);
+        int32_t tex_w = (int32_t)((double)base_w * supersample_level);
+        int32_t tex_h = (int32_t)((double)base_h * supersample_level);
+
+        if (tex_w != std3D_pFb->w || tex_h != std3D_pFb->h 
+            || (!(std3D_pFb->enable_extra & 1) && jkPlayer_enableBloom)
+            || (!(std3D_pFb->enable_extra & 2) && jkPlayer_enableSSAO))
+        {
+            std3D_deleteFramebuffer(std3D_pFb);
+            std3D_generateFramebuffer(tex_w, tex_h, std3D_pFb);
+        }
+
+        // Always keep the window target dimensions synchronized even if the world FBO size did not change.
+        std3D_pFb->window.fbo = std3D_windowFbo;
+        std3D_pFb->window.w = presentW;
+        std3D_pFb->window.h = presentH;
+        std3D_pFb->window.iw = presentW;
+        std3D_pFb->window.ih = presentH;
     }
 
     glBindFramebuffer(GL_FRAMEBUFFER, std3D_pFb->fbo);
@@ -862,11 +1152,11 @@ int std3D_StartScene()
     //glClampColor(GL_CLAMP_FRAGMENT_COLOR, GL_FALSE);
 
     // Technically this should be from Clear2
-    // Preserve transparency around the multiplayer character preview.
-    glClearColor(0.0, 0.0, 0.0, jkGuiBuildMulti_bRendering ? 0.0 : 1.0);
+    // Preserve transparency around offscreen sub-canvas renders (e.g. character preview).
+    glClearColor(0.0, 0.0, 0.0, std3D_pOffscreenCanvas ? 0.0 : 1.0);
     glClear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
     
-    if (jkGuiBuildMulti_bRendering && rdColormap_pCurMap && loaded_colormap != rdColormap_pCurMap)
+    if (std3D_pOffscreenCanvas && rdColormap_pCurMap && loaded_colormap != rdColormap_pCurMap)
     {
         glBindTexture(GL_TEXTURE_2D, worldpal_texture);
         memcpy(worldpal_data, rdColormap_pCurMap->colors, 0x300);
@@ -970,18 +1260,33 @@ int std3D_EndScene()
         last_tex = NULL;
         last_flags = 0;
         std3D_ResetRenderList();
+        if (std3D_pOffscreenCanvas) {
+            std3D_pFb = std3D_pSavedFb ? std3D_pSavedFb : &std3D_framebuffers[0];
+            std3D_pSavedFb = NULL;
+        }
         return 1;
     }
 
     glDisableVertexAttribArray(attribute_v_uv);
+    glDisableVertexAttribArray(attribute_v_light);
     glDisableVertexAttribArray(attribute_v_color);
     glDisableVertexAttribArray(attribute_coord3d);
 
-    //printf("End draw\n");
     last_tex = NULL;
     last_flags = 0;
     std3D_ResetRenderList();
-    //printf("%u tris\n", rendered_tris);
+
+    if (std3D_pOffscreenCanvas)
+    {
+        std3D_ResolveOffscreenFb(&std3D_offscreenFb, std3D_offscreenCanvasW);
+#ifdef NO_JK_MMAP
+        if (std3D_offscreenFb.characterPreviewReady && std3D_pOffscreenCanvas->pVBuffer)
+            std3D_pOffscreenCanvas->pVBuffer->usageFlags |= STDVBUFFER_USAGE_OFFSCREEN_3D;
+#endif
+        std3D_pFb = std3D_pSavedFb ? std3D_pSavedFb : &std3D_framebuffers[0];
+        std3D_pSavedFb = NULL;
+    }
+
     return 1;
 }
 
@@ -1014,31 +1319,44 @@ int std3D_RenderListVerticesFinish()
     return 1;
 }
 
-void std3D_DrawMenuSubrect(flex_t x, flex_t y, flex_t w, flex_t h, flex_t dstX, flex_t dstY, flex_t scale)
+static void std3D_DrawMenuSubrectRGBA(flex_t x, flex_t y, flex_t w, flex_t h, flex_t dstX, flex_t dstY, flex_t scale, uint8_t r, uint8_t g, uint8_t b, uint8_t a)
 {
-    //double tex_w = (double)Window_xSize;
-    //double tex_h = (double)Window_ySize;
     double tex_w = Video_menuBuffer.format.width;
     double tex_h = Video_menuBuffer.format.height;
+    if (tex_w < 1.0 || tex_h < 1.0)
+        return;
 
     float w_dst = w;
     float h_dst = h;
 
     if (scale == 0.0)
     {
-        w_dst = (w / tex_w) * (double)Window_xSize;
-        h_dst = (h / tex_h) * (double)Window_ySize;
+        int presentW = 640, presentH = 480;
+        stdDisplay_GetPresentSize(&presentW, &presentH);
+        int targetW = presentW;
+        int targetH = presentH;
+        if (jkGame_isDDraw && !jkCutscene_isRendering) {
+            int vpX, vpY;
+            Video_GetGameplayViewport(presentW, presentH, &vpX, &vpY, &targetW, &targetH);
+        }
 
-        dstX = (dstX / tex_w) * (double)Window_xSize;
-        dstY = (dstY / tex_h) * (double)Window_ySize;
+        w_dst = (w / tex_w) * (double)targetW;
+        h_dst = (h / tex_h) * (double)targetH;
+
+        dstX = (dstX / tex_w) * (double)targetW;
+        dstY = (dstY / tex_h) * (double)targetH;
 
         scale = 1.0;
     }
+
+    if (GL_tmpVerticesAmt + 4 > STD3D_MAX_VERTICES || GL_tmpTrisAmt + 2 > STD3D_MAX_TRIS)
+        return;
 
     double u1 = (x / tex_w);
     double u2 = ((x+w) / tex_w);
     double v1 = (y / tex_h);
     double v2 = ((y+h) / tex_h);
+    uint32_t color = ((uint32_t)r) | ((uint32_t)g << 8) | ((uint32_t)b << 16) | ((uint32_t)a << 24);
 
     GL_tmpVertices[GL_tmpVerticesAmt+0].x = dstX;
     GL_tmpVertices[GL_tmpVerticesAmt+0].y = dstY;
@@ -1046,7 +1364,7 @@ void std3D_DrawMenuSubrect(flex_t x, flex_t y, flex_t w, flex_t h, flex_t dstX, 
     GL_tmpVertices[GL_tmpVerticesAmt+0].tu = u1;
     GL_tmpVertices[GL_tmpVerticesAmt+0].tv = v1;
     *(uint32_t*)&GL_tmpVertices[GL_tmpVerticesAmt+0].nx = 0;
-    GL_tmpVertices[GL_tmpVerticesAmt+0].color = 0xFFFFFFFF;
+    GL_tmpVertices[GL_tmpVerticesAmt+0].color = color;
     *(uint32_t*)&GL_tmpVertices[GL_tmpVerticesAmt+0].nz = 0;
     
     GL_tmpVertices[GL_tmpVerticesAmt+1].x = dstX;
@@ -1055,7 +1373,7 @@ void std3D_DrawMenuSubrect(flex_t x, flex_t y, flex_t w, flex_t h, flex_t dstX, 
     GL_tmpVertices[GL_tmpVerticesAmt+1].tu = u1;
     GL_tmpVertices[GL_tmpVerticesAmt+1].tv = v2;
     *(uint32_t*)&GL_tmpVertices[GL_tmpVerticesAmt+1].nx = 0;
-    GL_tmpVertices[GL_tmpVerticesAmt+1].color = 0xFFFFFFFF;
+    GL_tmpVertices[GL_tmpVerticesAmt+1].color = color;
     *(uint32_t*)&GL_tmpVertices[GL_tmpVerticesAmt+1].nz = 0;
     
     GL_tmpVertices[GL_tmpVerticesAmt+2].x = dstX + (scale * w_dst);
@@ -1064,7 +1382,7 @@ void std3D_DrawMenuSubrect(flex_t x, flex_t y, flex_t w, flex_t h, flex_t dstX, 
     GL_tmpVertices[GL_tmpVerticesAmt+2].tu = u2;
     GL_tmpVertices[GL_tmpVerticesAmt+2].tv = v2;
     *(uint32_t*)&GL_tmpVertices[GL_tmpVerticesAmt+2].nx = 0;
-    GL_tmpVertices[GL_tmpVerticesAmt+2].color = 0xFFFFFFFF;
+    GL_tmpVertices[GL_tmpVerticesAmt+2].color = color;
     *(uint32_t*)&GL_tmpVertices[GL_tmpVerticesAmt+2].nz = 0;
     
     GL_tmpVertices[GL_tmpVerticesAmt+3].x = dstX + (scale * w_dst);
@@ -1073,7 +1391,7 @@ void std3D_DrawMenuSubrect(flex_t x, flex_t y, flex_t w, flex_t h, flex_t dstX, 
     GL_tmpVertices[GL_tmpVerticesAmt+3].tu = u2;
     GL_tmpVertices[GL_tmpVerticesAmt+3].tv = v1;
     *(uint32_t*)&GL_tmpVertices[GL_tmpVerticesAmt+3].nx = 0;
-    GL_tmpVertices[GL_tmpVerticesAmt+3].color = 0xFFFFFFFF;
+    GL_tmpVertices[GL_tmpVerticesAmt+3].color = color;
     *(uint32_t*)&GL_tmpVertices[GL_tmpVerticesAmt+3].nz = 0;
     
     GL_tmpTris[GL_tmpTrisAmt+0].v1 = GL_tmpVerticesAmt+1;
@@ -1088,78 +1406,20 @@ void std3D_DrawMenuSubrect(flex_t x, flex_t y, flex_t w, flex_t h, flex_t dstX, 
     GL_tmpTrisAmt += 2;
 }
 
-void std3D_DrawMenuSubrect2(flex_t x, flex_t y, flex_t w, flex_t h, flex_t dstX, flex_t dstY, flex_t scale)
+void std3D_DrawMenuSubrect(flex_t x, flex_t y, flex_t w, flex_t h, flex_t dstX, flex_t dstY, flex_t scale)
 {
-    //double tex_w = (double)Window_xSize;
-    //double tex_h = (double)Window_ySize;
-    double tex_w = Video_menuBuffer.format.width;
-    double tex_h = Video_menuBuffer.format.height;
+    std3D_DrawMenuSubrectRGBA(x, y, w, h, dstX, dstY, scale, 255, 255, 255, 255);
+}
 
-    float w_dst = w;
-    float h_dst = h;
-
-    if (scale == 0.0)
-    {
-        w_dst = (w / tex_w) * (double)Window_xSize;
-        h_dst = (h / tex_h) * (double)Window_ySize;
-
-        dstX = (dstX / tex_w) * (double)Window_xSize;
-        dstY = (dstY / tex_h) * (double)Window_ySize;
-
-        scale = 1.0;
-    }
-
-    double u1 = (x / tex_w);
-    double u2 = ((x+w) / tex_w);
-    double v1 = (y / tex_h);
-    double v2 = ((y+h) / tex_h);
-
-    GL_tmpVertices[GL_tmpVerticesAmt+0].x = dstX;
-    GL_tmpVertices[GL_tmpVerticesAmt+0].y = dstY;
-    GL_tmpVertices[GL_tmpVerticesAmt+0].z = 0.0;
-    GL_tmpVertices[GL_tmpVerticesAmt+0].tu = u1;
-    GL_tmpVertices[GL_tmpVerticesAmt+0].tv = v1;
-    *(uint32_t*)&GL_tmpVertices[GL_tmpVerticesAmt+0].nx = 0;
-    GL_tmpVertices[GL_tmpVerticesAmt+0].color = 0x000000FF;
-    *(uint32_t*)&GL_tmpVertices[GL_tmpVerticesAmt+0].nz = 0;
-    
-    GL_tmpVertices[GL_tmpVerticesAmt+1].x = dstX;
-    GL_tmpVertices[GL_tmpVerticesAmt+1].y = dstY + (scale * h_dst);
-    GL_tmpVertices[GL_tmpVerticesAmt+1].z = 0.0;
-    GL_tmpVertices[GL_tmpVerticesAmt+1].tu = u1;
-    GL_tmpVertices[GL_tmpVerticesAmt+1].tv = v2;
-    *(uint32_t*)&GL_tmpVertices[GL_tmpVerticesAmt+1].nx = 0;
-    GL_tmpVertices[GL_tmpVerticesAmt+1].color = 0x000000FF;
-    *(uint32_t*)&GL_tmpVertices[GL_tmpVerticesAmt+1].nz = 0;
-    
-    GL_tmpVertices[GL_tmpVerticesAmt+2].x = dstX + (scale * w_dst);
-    GL_tmpVertices[GL_tmpVerticesAmt+2].y = dstY + (scale * h_dst);
-    GL_tmpVertices[GL_tmpVerticesAmt+2].z = 0.0;
-    GL_tmpVertices[GL_tmpVerticesAmt+2].tu = u2;
-    GL_tmpVertices[GL_tmpVerticesAmt+2].tv = v2;
-    *(uint32_t*)&GL_tmpVertices[GL_tmpVerticesAmt+2].nx = 0;
-    GL_tmpVertices[GL_tmpVerticesAmt+2].color = 0x000000FF;
-    *(uint32_t*)&GL_tmpVertices[GL_tmpVerticesAmt+2].nz = 0;
-    
-    GL_tmpVertices[GL_tmpVerticesAmt+3].x = dstX + (scale * w_dst);
-    GL_tmpVertices[GL_tmpVerticesAmt+3].y = dstY;
-    GL_tmpVertices[GL_tmpVerticesAmt+3].z = 0.0;
-    GL_tmpVertices[GL_tmpVerticesAmt+3].tu = u2;
-    GL_tmpVertices[GL_tmpVerticesAmt+3].tv = v1;
-    *(uint32_t*)&GL_tmpVertices[GL_tmpVerticesAmt+3].nx = 0;
-    GL_tmpVertices[GL_tmpVerticesAmt+3].color = 0x000000FF;
-    *(uint32_t*)&GL_tmpVertices[GL_tmpVerticesAmt+3].nz = 0;
-    
-    GL_tmpTris[GL_tmpTrisAmt+0].v1 = GL_tmpVerticesAmt+1;
-    GL_tmpTris[GL_tmpTrisAmt+0].v2 = GL_tmpVerticesAmt+0;
-    GL_tmpTris[GL_tmpTrisAmt+0].v3 = GL_tmpVerticesAmt+2;
-    
-    GL_tmpTris[GL_tmpTrisAmt+1].v1 = GL_tmpVerticesAmt+0;
-    GL_tmpTris[GL_tmpTrisAmt+1].v2 = GL_tmpVerticesAmt+3;
-    GL_tmpTris[GL_tmpTrisAmt+1].v3 = GL_tmpVerticesAmt+2;
-    
-    GL_tmpVerticesAmt += 4;
-    GL_tmpTrisAmt += 2;
+static void std3D_MenuSubrectEmitCb(
+    flex_t srcX, flex_t srcY, flex_t srcW, flex_t srcH,
+    flex_t dstX, flex_t dstY, flex_t scale,
+    uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+    void* userData
+)
+{
+    (void)userData;
+    std3D_DrawMenuSubrectRGBA(srcX, srcY, srcW, srcH, dstX, dstY, scale, r, g, b, a);
 }
 
 static rdDDrawSurface* test_idk = NULL;
@@ -1168,10 +1428,6 @@ void std3D_DrawMapOverlay();
 void std3D_DrawUIRenderList();
 
 #ifdef RDRASTER_SOFTWARE_RENDERER
-static GLuint std3D_swWorldTexId = 0;
-static int    std3D_swWorldTexW = 0;
-static int    std3D_swWorldTexH = 0;
-
 // Present the software-rendered world buffer as a full-window quad, underneath the HUD/menu overlay.
 // The software renderer draws the world at the full menu-buffer resolution into Video_pSwWorldBuffer
 // (see the jkGame_Update software bracket, which redirects the camera canvas there). Here it is
@@ -1186,32 +1442,17 @@ static void std3D_PresentSWWorld(void)
     Video_swWorldPresentPending = 0;
 
     tVBuffer* pWorld = Video_pSwWorldBuffer;
-    if (pWorld == NULL || pWorld->sdlSurface == NULL)
+    GLuint swWorldTexId = std3D_SyncVBuffer(pWorld);
+    if (!swWorldTexId)
         return;
 
-    int w = pWorld->format.width;
-    int h = pWorld->format.height;
-
-    // (Re)create the GL texture on first use or when the world buffer resized.
-    if (std3D_swWorldTexId == 0 || std3D_swWorldTexW != w || std3D_swWorldTexH != h)
-    {
-        if (std3D_swWorldTexId != 0)
-            glDeleteTextures(1, &std3D_swWorldTexId);
-        glGenTextures(1, &std3D_swWorldTexId);
-        glBindTexture(GL_TEXTURE_2D, std3D_swWorldTexId);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w, h, 0, GL_RED, GL_UNSIGNED_BYTE, NULL);
-        std3D_swWorldTexW = w;
-        std3D_swWorldTexH = h;
-    }
-    // Upload the current frame's world pixels EVERY frame (like the menu buffer) — uploading only on
-    // (re)create would freeze the world on the first rendered frame.
-    glBindTexture(GL_TEXTURE_2D, std3D_swWorldTexId);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_UNSIGNED_BYTE, pWorld->sdlSurface->pixels);
+    int presentW = 640, presentH = 480;
+    stdDisplay_GetPresentSize(&presentW, &presentH);
 
     glBindFramebuffer(GL_FRAMEBUFFER, std3D_windowFbo);
+    glViewport(0, 0, presentW, presentH);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
     glDepthMask(GL_TRUE);
     glCullFace(GL_FRONT);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -1219,15 +1460,17 @@ static void std3D_PresentSWWorld(void)
     glUseProgram(programMenu);
 
     // Software-rendered world frames must use the original palette shader path.
-    glUniform1i(programMenu_uniform_pngFullscreen, 0);
-    glUniform1i(programMenu_uniform_usePngBackground, 0);
+    if (programMenu_uniform_rgbaMode >= 0)
+        glUniform1i(programMenu_uniform_rgbaMode, 0);
+    if (programMenu_uniform_menuBilinear >= 0)
+        glUniform1i(programMenu_uniform_menuBilinear, jkPlayer_bNearestGameplay ? 0 : 1);
 
     // Full-window quad sampling the entire world texture, same tv convention as the menu present
     // (screen top y=0 -> tv=0), so the top-down 8bpp buffer renders upright.
     GL_tmpVertices[0].x = 0.0;           GL_tmpVertices[0].y = 0.0;           GL_tmpVertices[0].tu = 0.0; GL_tmpVertices[0].tv = 0.0;
-    GL_tmpVertices[1].x = 0.0;           GL_tmpVertices[1].y = Window_ySize;  GL_tmpVertices[1].tu = 0.0; GL_tmpVertices[1].tv = 1.0;
-    GL_tmpVertices[2].x = Window_xSize;  GL_tmpVertices[2].y = Window_ySize;  GL_tmpVertices[2].tu = 1.0; GL_tmpVertices[2].tv = 1.0;
-    GL_tmpVertices[3].x = Window_xSize;  GL_tmpVertices[3].y = 0.0;           GL_tmpVertices[3].tu = 1.0; GL_tmpVertices[3].tv = 0.0;
+    GL_tmpVertices[1].x = 0.0;           GL_tmpVertices[1].y = presentH;      GL_tmpVertices[1].tu = 0.0; GL_tmpVertices[1].tv = 1.0;
+    GL_tmpVertices[2].x = presentW;      GL_tmpVertices[2].y = presentH;      GL_tmpVertices[2].tu = 1.0; GL_tmpVertices[2].tv = 1.0;
+    GL_tmpVertices[3].x = presentW;      GL_tmpVertices[3].y = 0.0;           GL_tmpVertices[3].tu = 1.0; GL_tmpVertices[3].tv = 0.0;
     for (int i = 0; i < 4; i++)
     {
         GL_tmpVertices[i].z = 0.0;
@@ -1239,7 +1482,7 @@ static void std3D_PresentSWWorld(void)
     GL_tmpTris[1].v1 = 0; GL_tmpTris[1].v2 = 3; GL_tmpTris[1].v3 = 2;
 
     glActiveTexture(GL_TEXTURE0 + 0);
-    glBindTexture(GL_TEXTURE_2D, std3D_swWorldTexId);
+    glBindTexture(GL_TEXTURE_2D, swWorldTexId);
     glActiveTexture(GL_TEXTURE0 + 1);
     glBindTexture(GL_TEXTURE_2D, displaypal_texture);
     glActiveTexture(GL_TEXTURE0 + 0);
@@ -1256,17 +1499,19 @@ static void std3D_PresentSWWorld(void)
     glEnableVertexAttribArray(programMenu_attribute_v_uv);
 
     {
-        float scaleX = 1.0 / ((double)Window_xSize / 2.0);
-        float scaleY = 1.0 / ((double)Window_ySize / 2.0);
-        float width = Window_xSize, height = Window_ySize;
+        float scaleX = 1.0 / ((double)presentW / 2.0);
+        float scaleY = 1.0 / ((double)presentH / 2.0);
+        float width = presentW, height = presentH;
         float d3dmat[16] = {
             scaleX, 0, 0, 0,
             0, -scaleY, 0, 0,
             0, 0, 1, 0,
             -(width / 2) * scaleX, (height / 2) * scaleY, -1, 1
         };
+        int vpX, vpY, vpW, vpH;
+        Video_GetGameplayViewport(presentW, presentH, &vpX, &vpY, &vpW, &vpH);
         glUniformMatrix4fv(programMenu_uniform_mvp, 1, GL_FALSE, d3dmat);
-        glViewport(0, 0, width, height);
+        glViewport(vpX, presentH - (vpY + vpH), vpW, vpH);
     }
 
     menu_data_elements[0] = GL_tmpTris[0].v1;
@@ -1285,819 +1530,311 @@ static void std3D_PresentSWWorld(void)
 }
 #endif
 
-// Added: appends a dimmed menu quad spanning screen x [x0, x1] that samples u from u0 (at x0) to
-// u1 (at x1), so u0 > u1 gives a horizontal mirror. Used to fill the menu pillarbox bars.
-static void std3D_PushMenuMirrorQuad(float x0, float x1, float u0, float u1, float h, float v)
+#ifdef STD3D_SUPPORTS_HD_ASSETS
+uint32_t std3D_EnsureBitmapPngLoaded(stdBitmap* pBmp)
 {
-    const uint32_t dimColor = 0xFF606060;
-    float xs[4] = {x0, x0, x1, x1};
-    float ys[4] = {0.0, h, h, 0.0};
-    float us[4] = {u0, u0, u1, u1};
-    float vs[4] = {0.0, v, v, 0.0};
+    if (Main_bHeadless || !has_initted || !pBmp)
+        return 0;
+    if (pBmp->pngTexId)
+        return pBmp->pngTexId;
+    if (pBmp->bPngUploadFailed || !pBmp->pPngRgbaData || pBmp->pngWidth <= 0 || pBmp->pngHeight <= 0)
+        return 0;
 
-    for (int i = 0; i < 4; i++)
+    int maxTexSize = std3D_GetCaps()->maxTexSize;
+    if (maxTexSize > 0 && (pBmp->pngWidth > maxTexSize || pBmp->pngHeight > maxTexSize))
     {
-        D3DVERTEX* pVert = &GL_tmpVertices[GL_tmpVerticesAmt+i];
-        pVert->x = xs[i];
-        pVert->y = ys[i];
-        pVert->z = 0.0;
-        pVert->tu = us[i];
-        pVert->tv = vs[i];
-        *(uint32_t*)&pVert->nx = 0;
-        pVert->color = dimColor;
-        *(uint32_t*)&pVert->nz = 0;
+        stdPlatform_Printf("std3D: PNG bitmap %dx%d exceeds GL_MAX_TEXTURE_SIZE (%d)\n", pBmp->pngWidth, pBmp->pngHeight, maxTexSize);
+        pBmp->bPngUploadFailed = 1;
+        jkGuiRend_NotifyPngUploadFailed(pBmp);
+        return 0;
     }
 
-    GL_tmpTris[GL_tmpTrisAmt+0].v1 = GL_tmpVerticesAmt+1;
-    GL_tmpTris[GL_tmpTrisAmt+0].v2 = GL_tmpVerticesAmt+0;
-    GL_tmpTris[GL_tmpTrisAmt+0].v3 = GL_tmpVerticesAmt+2;
+    for (int i = 0; i < 16 && glGetError() != GL_NO_ERROR; i++) {}
 
-    GL_tmpTris[GL_tmpTrisAmt+1].v1 = GL_tmpVerticesAmt+0;
-    GL_tmpTris[GL_tmpTrisAmt+1].v2 = GL_tmpVerticesAmt+3;
-    GL_tmpTris[GL_tmpTrisAmt+1].v3 = GL_tmpVerticesAmt+2;
-
-    GL_tmpVerticesAmt += 4;
-    GL_tmpTrisAmt += 2;
-}
-
-// PNG menu background support
-static void std3D_UpdatePngMenuMask(void)
-{
-#if defined(SDL2_RENDER) && defined(TARGET_CAN_JKGM)
-    const uint8_t* mask = jkGuiRend_PngMaskGetData();
-
-    if (!mask)
-        return;
-
-    if (!std3D_pngMenuMaskTexture)
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    if (!tex)
     {
-        glGenTextures(1, &std3D_pngMenuMaskTexture);
-
-        if (!std3D_pngMenuMaskTexture)
-            return;
-
-        glBindTexture(GL_TEXTURE_2D, std3D_pngMenuMaskTexture);
-
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    }
-    else
-    {
-        glBindTexture(GL_TEXTURE_2D, std3D_pngMenuMaskTexture);
-    }
-
-    GLint oldUnpackAlignment = 4;
-    glGetIntegerv(GL_UNPACK_ALIGNMENT, &oldUnpackAlignment);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-
-    glTexImage2D(
-        GL_TEXTURE_2D,
-        0,
-        GL_R8,
-        640,
-        480,
-        0,
-        GL_RED,
-        GL_UNSIGNED_BYTE,
-        mask
-    );
-
-    glPixelStorei(GL_UNPACK_ALIGNMENT, oldUnpackAlignment);
-#endif
-}
-
-// PNG menu background support
-static void std3D_LoadPngMenuBackground(void)
-{
-#if defined(SDL2_RENDER) && defined(TARGET_CAN_JKGM)
-    const char* bmPath = jkGuiRend_PngGetBackgroundPath();
-
-    char pngPath[256] = { 0 };
-
-    if (bmPath && bmPath[0])
-    {
-        const char* filename = strrchr(bmPath, '\\');
-
-        if (!filename)
-            filename = strrchr(bmPath, '/');
-
-        filename = filename ? filename + 1 : bmPath;
-
-        snprintf(
-            pngPath,
-            sizeof(pngPath),
-            "RESOURCE/ui/bm/%s",
-            filename
-        );
-
-        char* extension = strrchr(pngPath, '.');
-
-        if (extension &&
-            (extension[1] == 'b' || extension[1] == 'B') &&
-            (extension[2] == 'm' || extension[2] == 'M') &&
-            extension[3] == '\0')
-        {
-            strcpy(extension, ".png");
-        }
-        else
-        {
-            pngPath[0] = '\0';
-        }
-    }
-
-    // Keep the existing texture when the background has not changed.
-    if (strcmp(std3D_pngMenuCurrentPath, pngPath) == 0)
-        return;
-
-    // Release the previous menu background.
-    if (std3D_pngMenuTexture)
-    {
-        glDeleteTextures(1, &std3D_pngMenuTexture);
-        std3D_pngMenuTexture = 0;
-    }
-
-    std3D_pngMenuWidth = 0;
-    std3D_pngMenuHeight = 0;
-
-    strcpy(std3D_pngMenuCurrentPath, pngPath);
-
-    // No supported background or filename.
-    if (!pngPath[0])
-        return;
-
-    int width = 0;
-    int height = 0;
-    int hasAlpha = 0;
-    unsigned char* pixels = NULL;
-
-    if (!jkgm_loadPngImage(
-        pngPath,
-        &width,
-        &height,
-        &hasAlpha,
-        &pixels,
-        0
-    ))
-    {
-        // The original BM remains active when no PNG is available.
-        return;
-    }
-
-    if (!pixels || width <= 0 || height <= 0)
-    {
-        jkgm_aligned_free(pixels);
-        return;
-    }
-
-    glGenTextures(1, &std3D_pngMenuTexture);
-
-    if (!std3D_pngMenuTexture)
-    {
-        jkgm_aligned_free(pixels);
-        return;
+        pBmp->bPngUploadFailed = 1;
+        jkGuiRend_NotifyPngUploadFailed(pBmp);
+        return 0;
     }
 
     glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, std3D_pngMenuTexture);
-
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    GLint filter = pBmp->bPngLinear ? GL_LINEAR : GL_NEAREST;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
-    GLint oldUnpackAlignment = 4;
-    glGetIntegerv(GL_UNPACK_ALIGNMENT, &oldUnpackAlignment);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    GLint oldAlign = 4;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &oldAlign);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, pBmp->pngWidth, pBmp->pngHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, pBmp->pPngRgbaData);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, oldAlign);
 
-    GLenum format = hasAlpha ? GL_RGBA : GL_RGB;
+    if (glGetError() != GL_NO_ERROR)
+    {
+        glDeleteTextures(1, &tex);
+        pBmp->bPngUploadFailed = 1;
+        jkGuiRend_NotifyPngUploadFailed(pBmp);
+        return 0;
+    }
 
-    glTexImage2D(
-        GL_TEXTURE_2D,
-        0,
-        format,
-        width,
-        height,
-        0,
-        format,
-        GL_UNSIGNED_BYTE,
-        pixels
-    );
+    pBmp->pngTexId = tex;
+    int alreadyTracked = 0;
+    for (size_t i = 0; i < std3D_numPngBitmaps; i++)
+    {
+        if (std3D_aPngBitmaps[i] == pBmp)
+        {
+            alreadyTracked = 1;
+            break;
+        }
+    }
+    if (!alreadyTracked && std3D_numPngBitmaps < STD3D_MAX_PNG_BITMAPS)
+        std3D_aPngBitmaps[std3D_numPngBitmaps++] = pBmp;
 
-    glPixelStorei(GL_UNPACK_ALIGNMENT, oldUnpackAlignment);
-
-    std3D_pngMenuWidth = width;
-    std3D_pngMenuHeight = height;
-
-    jkgm_aligned_free(pixels);
-
-    stdPlatform_Printf(
-        "PNG menu background loaded: %s (%dx%d)\n",
-        pngPath,
-        width,
-        height
-    );
+    return tex;
+}
 #endif
+
+#define STD3D_MENU_RGBA_BATCH_QUADS 256
+typedef struct std3DMenuRgbaBatch
+{
+    GLuint curTex;
+    int quadCount;
+    float mvp[16];
+    D3DVERTEX verts[STD3D_MENU_RGBA_BATCH_QUADS * 4];
+    GLushort indices[STD3D_MENU_RGBA_BATCH_QUADS * 6];
+} std3DMenuRgbaBatch;
+
+static void std3D_FlushMenuRgbaBatch(std3DMenuRgbaBatch* pBatch)
+{
+    if (!pBatch || pBatch->quadCount <= 0)
+        return;
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, pBatch->curTex ? pBatch->curTex : blank_tex_white);
+    glBindBuffer(GL_ARRAY_BUFFER, menu_vbo_all);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(pBatch->quadCount * 4 * sizeof(D3DVERTEX)), pBatch->verts, GL_STREAM_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, menu_ibo_triangle);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(pBatch->quadCount * 6 * sizeof(GLushort)), pBatch->indices, GL_STREAM_DRAW);
+
+    if (programMenu_uniform_rgbaMode >= 0)
+    {
+        glVertexAttribPointer(programMenu_attribute_coord3d, 3, GL_FLOAT, GL_FALSE, sizeof(D3DVERTEX), (GLvoid*)offsetof(D3DVERTEX, x));
+        glVertexAttribPointer(programMenu_attribute_v_color, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(D3DVERTEX), (GLvoid*)offsetof(D3DVERTEX, color));
+        glVertexAttribPointer(programMenu_attribute_v_uv, 2, GL_FLOAT, GL_FALSE, sizeof(D3DVERTEX), (GLvoid*)offsetof(D3DVERTEX, tu));
+        glDrawElements(GL_TRIANGLES, pBatch->quadCount * 6, GL_UNSIGNED_SHORT, 0);
+    }
+    else
+    {
+        // Fallback when a pre-#538 menu_f.glsl is extracted in the user's game folder
+        glUseProgram(std3D_uiProgram.program);
+        glUniformMatrix4fv(std3D_uiProgram.uniform_mvp, 1, GL_FALSE, pBatch->mvp);
+        glUniform1i(std3D_uiProgram.uniform_tex, 0);
+        glUniform1f(std3D_uiProgram.uniform_param1, 1.0f);
+        glUniform1f(std3D_uiProgram.uniform_param3, 1.0f);
+
+        glEnableVertexAttribArray(std3D_uiProgram.attribute_coord3d);
+        glEnableVertexAttribArray(std3D_uiProgram.attribute_v_color);
+        glEnableVertexAttribArray(std3D_uiProgram.attribute_v_uv);
+        glVertexAttribPointer(std3D_uiProgram.attribute_coord3d, 3, GL_FLOAT, GL_FALSE, sizeof(D3DVERTEX), (GLvoid*)offsetof(D3DVERTEX, x));
+        glVertexAttribPointer(std3D_uiProgram.attribute_v_color, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(D3DVERTEX), (GLvoid*)offsetof(D3DVERTEX, color));
+        glVertexAttribPointer(std3D_uiProgram.attribute_v_uv, 2, GL_FLOAT, GL_FALSE, sizeof(D3DVERTEX), (GLvoid*)offsetof(D3DVERTEX, tu));
+
+        glDrawElements(GL_TRIANGLES, pBatch->quadCount * 6, GL_UNSIGNED_SHORT, 0);
+
+        glDisableVertexAttribArray(std3D_uiProgram.attribute_v_uv);
+        glDisableVertexAttribArray(std3D_uiProgram.attribute_v_color);
+        glDisableVertexAttribArray(std3D_uiProgram.attribute_coord3d);
+        glUseProgram(programMenu);
+        glEnableVertexAttribArray(programMenu_attribute_coord3d);
+        glEnableVertexAttribArray(programMenu_attribute_v_color);
+        glEnableVertexAttribArray(programMenu_attribute_v_uv);
+    }
+
+    pBatch->quadCount = 0;
+}
+
+static void std3D_EmitMenuRgbaQuadCb(
+    uint32_t texId,
+    flex_t x0, flex_t y0, flex_t x1, flex_t y1,
+    flex_t u0, flex_t v0, flex_t u1, flex_t v1,
+    uint8_t r, uint8_t g, uint8_t b, uint8_t a,
+    void* userData
+)
+{
+    std3DMenuRgbaBatch* pBatch = (std3DMenuRgbaBatch*)userData;
+    GLuint resolvedTex = texId ? (GLuint)texId : blank_tex_white;
+    if (pBatch->quadCount > 0 && (pBatch->curTex != resolvedTex || pBatch->quadCount >= STD3D_MENU_RGBA_BATCH_QUADS))
+        std3D_FlushMenuRgbaBatch(pBatch);
+
+    pBatch->curTex = resolvedTex;
+    int vOff = pBatch->quadCount * 4;
+    int iOff = pBatch->quadCount * 6;
+    uint32_t color = ((uint32_t)r) | ((uint32_t)g << 8) | ((uint32_t)b << 16) | ((uint32_t)a << 24);
+
+    memset(&pBatch->verts[vOff], 0, sizeof(D3DVERTEX) * 4);
+    pBatch->verts[vOff + 0].x = (float)x0; pBatch->verts[vOff + 0].y = (float)y0; pBatch->verts[vOff + 0].tu = (float)u0; pBatch->verts[vOff + 0].tv = (float)v0; pBatch->verts[vOff + 0].color = color;
+    pBatch->verts[vOff + 1].x = (float)x0; pBatch->verts[vOff + 1].y = (float)y1; pBatch->verts[vOff + 1].tu = (float)u0; pBatch->verts[vOff + 1].tv = (float)v1; pBatch->verts[vOff + 1].color = color;
+    pBatch->verts[vOff + 2].x = (float)x1; pBatch->verts[vOff + 2].y = (float)y1; pBatch->verts[vOff + 2].tu = (float)u1; pBatch->verts[vOff + 2].tv = (float)v1; pBatch->verts[vOff + 2].color = color;
+    pBatch->verts[vOff + 3].x = (float)x1; pBatch->verts[vOff + 3].y = (float)y0; pBatch->verts[vOff + 3].tu = (float)u1; pBatch->verts[vOff + 3].tv = (float)v0; pBatch->verts[vOff + 3].color = color;
+
+    pBatch->indices[iOff + 0] = (GLushort)(vOff + 1);
+    pBatch->indices[iOff + 1] = (GLushort)(vOff + 0);
+    pBatch->indices[iOff + 2] = (GLushort)(vOff + 2);
+    pBatch->indices[iOff + 3] = (GLushort)(vOff + 0);
+    pBatch->indices[iOff + 4] = (GLushort)(vOff + 3);
+    pBatch->indices[iOff + 5] = (GLushort)(vOff + 2);
+    pBatch->quadCount++;
 }
 
 void std3D_DrawMenu()
 {
     if (Main_bHeadless) return;
 
-    // PNG menu background support
-    if (jkGuiRend_IsMenuActive() &&
-        !jkCutscene_isRendering)
-    {
-        std3D_LoadPngMenuBackground();
-
-        if (std3D_pngMenuTexture)
-            std3D_UpdatePngMenuMask();
-    }
-
-    //printf("Draw menu\n");
     std3D_DrawSceneFbo();
-    //glFlush();
 
-    // When the software renderer presented the world this frame, its buffer already contains the HUD
-    // (Video_swCompositeOverlaysIntoWorld folded it in), so the in-game menu-overlay quad is skipped.
     int rdsw_bWorldPresented = 0;
 #ifdef RDRASTER_SOFTWARE_RENDERER
-    rdsw_bWorldPresented = Video_swWorldPresentPending; // capture before PresentSWWorld clears it
-    // Draw the full-window software world (world + composited HUD) as the single frame.
+    rdsw_bWorldPresented = Video_swWorldPresentPending;
     std3D_PresentSWWorld();
 #endif
 
+    int presentW = 640, presentH = 480;
+    stdDisplay_GetPresentSize(&presentW, &presentH);
+
+    int vpX = 0, vpY = 0, vpW = presentW, vpH = presentH;
+    if (jkGame_isDDraw && !jkCutscene_isRendering)
+        Video_GetGameplayViewport(presentW, presentH, &vpX, &vpY, &vpW, &vpH);
+
     glBindFramebuffer(GL_FRAMEBUFFER, std3D_windowFbo);
+    glViewport(vpX, presentH - (vpY + vpH), vpW, vpH);
     glDepthMask(GL_TRUE);
     glCullFace(GL_FRONT);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthFunc(GL_ALWAYS);
     glUseProgram(programMenu);
 
-    // PNG menu background support
-    glUniform1i(programMenu_uniform_usePngBackground, 0);
-    glUniform1i(programMenu_uniform_pngFullscreen, 0);
-    glUniform1i(programMenu_uniform_pngCharacterPreview, 0);
-    
-    float menu_w, menu_h, menu_u, menu_v, menu_x;
-    menu_w = (double)Window_xSize;
-    menu_h = (double)Window_ySize;
-    menu_u = 1.0;
-    menu_v = 1.0;
-    menu_x = 0.0;
-    
-    int bFixHudScale = 0;
-    int bMenuPillarbox = 0;
-
-    double fake_windowW = (double)Window_xSize;
-    double fake_windowH = (double)Window_ySize;
-
-    if (!jkGame_isDDraw && !jkGuiBuildMulti_bRendering && !jkCutscene_isRendering)
+    static std3DMenuRgbaBatch rgbaBatch;
     {
-        //menu_w = 640.0;
-        //menu_h = 480.0;
-
-        // Stretch screen
-        menu_u = (1.0 / Video_menuBuffer.format.width) * 640.0;
-        menu_v = (1.0 / Video_menuBuffer.format.height) * 480.0;
-
-        // Keep 4:3 aspect
-        menu_x = (menu_w - (menu_h * (640.0 / 480.0))) / 2.0;
-        menu_w = (menu_h * (640.0 / 480.0));
-        bMenuPillarbox = 1;
-    }
-    else if (jkCutscene_isRendering) {
-        bFixHudScale = 1;
-
-        //menu_w = 640.0;
-        //menu_h = 480.0;
-
-        menu_w = Video_menuBuffer.format.width;
-        menu_h = Video_menuBuffer.format.height;
-
-        // For ultrawide screens, limit the width to 16:9
-        if (Window_xSize > Window_ySize && ((double)Window_xSize / (double)Window_ySize) > (Main_bMotsCompat ? (16.0/9.0) : (21.0/9.0))) {
-            fake_windowW = fake_windowH * (16.0/9.0);
-        }
-
-        // Keep 4:3 aspect
-        menu_x = (menu_w - (menu_h * (640.0 / 480.0))) / 2.0;
-
-    }
-    else if (jkGuiBuildMulti_bRendering)
-    {
-        bFixHudScale = 1;
-
-        // Stretch screen
-        menu_u = (1.0 / Video_menuBuffer.format.width) * 640.0;
-        menu_v = (1.0 / Video_menuBuffer.format.height) * 480.0;
-
-        // Keep 4:3 aspect
-        menu_x = (menu_w - (menu_h * (640.0 / 480.0))) / 2.0;
-        menu_w = (menu_h * (640.0 / 480.0));
-    }
-    else
-    {
-        bFixHudScale = 0;
-
-        menu_w = Video_menuBuffer.format.width;
-        menu_h = Video_menuBuffer.format.height;
+        float scaleX = 1.0f / ((float)vpW / 2.0f);
+        float scaleY = 1.0f / ((float)vpH / 2.0f);
+        float width = (float)vpW, height = (float)vpH;
+        float d3dmat[16] = {
+            scaleX, 0, 0, 0,
+            0, -scaleY, 0, 0,
+            0, 0, 1, 0,
+            -(width / 2.0f) * scaleX, (height / 2.0f) * scaleY, -1, 1
+        };
+        memcpy(rgbaBatch.mvp, d3dmat, sizeof(d3dmat));
+        glUniformMatrix4fv(programMenu_uniform_mvp, 1, GL_FALSE, d3dmat);
     }
 
-    if (!bFixHudScale)
-    {
-        GL_tmpVertices[0].x = menu_x;
-        GL_tmpVertices[0].y = 0.0;
-        GL_tmpVertices[0].z = 0.0;
-        GL_tmpVertices[0].tu = 0.0;
-        GL_tmpVertices[0].tv = 0.0;
-        *(uint32_t*)&GL_tmpVertices[0].nx = 0;
-        GL_tmpVertices[0].color = 0xFFFFFFFF;
-        *(uint32_t*)&GL_tmpVertices[0].nz = 0;
-        
-        GL_tmpVertices[1].x = menu_x;
-        GL_tmpVertices[1].y = menu_h;
-        GL_tmpVertices[1].z = 0.0;
-        GL_tmpVertices[1].tu = 0.0;
-        GL_tmpVertices[1].tv = menu_v;
-        *(uint32_t*)&GL_tmpVertices[1].nx = 0;
-        GL_tmpVertices[1].color = 0xFFFFFFFF;
-        *(uint32_t*)&GL_tmpVertices[1].nz = 0;
-        
-        GL_tmpVertices[2].x = menu_x + menu_w;
-        GL_tmpVertices[2].y = menu_h;
-        GL_tmpVertices[2].z = 0.0;
-        GL_tmpVertices[2].tu = menu_u;
-        GL_tmpVertices[2].tv = menu_v;
-        *(uint32_t*)&GL_tmpVertices[2].nx = 0;
-        GL_tmpVertices[2].color = 0xFFFFFFFF;
-        *(uint32_t*)&GL_tmpVertices[2].nz = 0;
-        
-        GL_tmpVertices[3].x = menu_x + menu_w;
-        GL_tmpVertices[3].y = 0.0;
-        GL_tmpVertices[3].z = 0.0;
-        GL_tmpVertices[3].tu = menu_u;
-        GL_tmpVertices[3].tv = 0.0;
-        *(uint32_t*)&GL_tmpVertices[3].nx = 0;
-        GL_tmpVertices[3].color = 0xFFFFFFFF;
-        *(uint32_t*)&GL_tmpVertices[3].nz = 0;
-        
-        GL_tmpTris[0].v1 = 1;
-        GL_tmpTris[0].v2 = 0;
-        GL_tmpTris[0].v3 = 2;
-        
-        GL_tmpTris[1].v1 = 0;
-        GL_tmpTris[1].v2 = 3;
-        GL_tmpTris[1].v3 = 2;
-
-        // The software renderer already folded the HUD into the world buffer it just presented, so
-        // suppress this redundant in-game menu-overlay quad (else the HUD would be drawn twice).
-        GL_tmpVerticesAmt = rdsw_bWorldPresented ? 0 : 4;
-        GL_tmpTrisAmt = rdsw_bWorldPresented ? 0 : 2;
-
-        // Added: fill the 4:3 pillarbox bars of the menus with a dimmed mirror of the menu's
-        // edges instead of black.
-        if (bMenuPillarbox && menu_x > 0.0 && GL_tmpVerticesAmt)
-        {
-            float frac = menu_x / menu_w;
-            if (frac > 1.0) frac = 1.0;
-
-            // Left bar: mirror of the leftmost strip; right bar: mirror of the rightmost strip.
-            std3D_PushMenuMirrorQuad(0.0, menu_x, frac * menu_u, 0.0, menu_h, menu_v);
-            std3D_PushMenuMirrorQuad(menu_x + menu_w, (double)Window_xSize, menu_u, (1.0 - frac) * menu_u, menu_h, menu_v);
-        }
-    }
-    else if (jkGuiBuildMulti_bRendering)
-    {
-        GL_tmpVerticesAmt = 0;
-        GL_tmpTrisAmt = 0;
-
-        // Main View
-        std3D_DrawMenuSubrect(0, 0, 640, 480, menu_x, 0, menu_w/640.0);
-    }
-    else if (jkCutscene_isRendering)
-    {
-        GL_tmpVerticesAmt = 0;
-        GL_tmpTrisAmt = 0;
-
-        glBlendFunc(GL_SRC_ALPHA, GL_SRC_ALPHA);
-
-        int video_height = Main_bMotsCompat ? 350 : 300;
-        int subs_y = 350;
-        int subs_h = 130;
-        if (Main_bMotsCompat) {
-            subs_y = 400;
-            subs_h = 80;
-        }
-
-        float partial_menu_w = (menu_h * (640.0 / 480.0));
-        float upscale = fake_windowW/640.0;
-        float upscale2 = (fake_windowH - (50 + video_height * upscale))/((double)subs_h);
-        float upscale3 = 1.0;//Window_ySize/480.0;
-
-        if (upscale2 < 1.0) {
-            upscale2 = 1.0;
-            if (fake_windowH > 480.0) {
-                upscale2 = 2.0;
-            }
-        }
-        if (upscale2 > upscale) {
-            upscale2 = upscale;
-        }
-
-        float shift_y = ((double)Window_ySize - fake_windowH) / 2.0;
-        float shift_x = ((double)Window_xSize - fake_windowW) / 2.0;
-
-        float sub_width = 640*upscale2;
-        float sub_x = (fake_windowW - sub_width) / 2.0;
-
-        float pause_width = 640*upscale3;
-        float pause_x = (fake_windowW - pause_width) / 2.0;
-
-        //printf("%f %f, %f %f %f, %d %d\n", sub_x, pause_x, upscale, upscale2, upscale3, Window_xSize, Window_ySize);
-
-        // Main View
-        std3D_DrawMenuSubrect(0, 50, 640, video_height, shift_x + 0, shift_y + 50, upscale);
-
-        // Subtitles
-        if (jkCutscene_dword_55B750) {
-            
-
-            // Some monitors might not have a bottom black bar, so draw an outline
-            std3D_DrawMenuSubrect2(0, subs_y, 640, subs_h, shift_x + sub_x-2, shift_y + fake_windowH - (subs_h*upscale2), upscale2);
-            std3D_DrawMenuSubrect2(0, subs_y, 640, subs_h, shift_x + sub_x+2, shift_y + fake_windowH - (subs_h*upscale2), upscale2);
-            std3D_DrawMenuSubrect2(0, subs_y, 640, subs_h, shift_x + sub_x, shift_y + fake_windowH - (subs_h*upscale2) - 2, upscale2);
-            std3D_DrawMenuSubrect2(0, subs_y, 640, subs_h, shift_x + sub_x, shift_y + fake_windowH - (subs_h*upscale2) + 2, upscale2);
-
-            //std3D_DrawMenuSubrect2(0, subs_y, 640, subs_h, shift_x + sub_x-2, shift_y + fake_windowH - (subs_h*upscale2) -2, upscale2);
-            //std3D_DrawMenuSubrect2(0, subs_y, 640, subs_h, shift_x + sub_x+2, shift_y + fake_windowH - (subs_h*upscale2) +2, upscale2);
-            //std3D_DrawMenuSubrect2(0, subs_y, 640, subs_h, shift_x + sub_x+2, shift_y + fake_windowH - (subs_h*upscale2) - 2, upscale2);
-            //std3D_DrawMenuSubrect2(0, subs_y, 640, subs_h, shift_x + sub_x-2, shift_y + fake_windowH - (subs_h*upscale2) + 2, upscale2);
-
-            std3D_DrawMenuSubrect(0, subs_y, 640, subs_h, shift_x + sub_x, shift_y + fake_windowH - (subs_h*upscale2), upscale2);
-        }
-
-        // Paused
-        std3D_DrawMenuSubrect(0, 10, 640, 40, shift_x + pause_x, shift_y + 0*upscale, upscale3);
-    }
-    else
-    {
-        GL_tmpVerticesAmt = 0;
-        GL_tmpTrisAmt = 0;
-
-        // Main View
-        std3D_DrawMenuSubrect(0, 128, menu_w, menu_h-256, 0, 128, 0.0);
-
-        float hudScale = Window_ySize / 480.0;
-
-        /*if (menu_w >= 3600)
-            hudScale = 4;
-        else if (menu_w >= 1800)
-            hudScale = 3;
-        else if (menu_w >= 1200)
-            hudScale = 2;*/
-
-        // Left and Right HUD
-        std3D_DrawMenuSubrect(0, menu_h - 64, 64, 64, 0, Window_ySize - 64*hudScale, hudScale);
-        std3D_DrawMenuSubrect(menu_w - 64, menu_h - 64, 64, 64, Window_xSize - 64*hudScale, Window_ySize - 64*hudScale, hudScale);
-
-        // Items
-        std3D_DrawMenuSubrect((menu_w / 2) - 128, menu_h - 64, 256, 64, (Window_xSize / 2) - (128*hudScale), Window_ySize - 64*hudScale, hudScale);
-
-        // Text
-        float textScale = hudScale;
-        if (jkDev_BMFontHeight > 11) {
-            textScale *= 11.0 / (float)jkDev_BMFontHeight;
-        }
-        float textWidth = menu_w - (48*2);
-        float textHeight = jkDev_BMFontHeight * 5.5;
-        float destTextWidth = textWidth * textScale;
-        std3D_DrawMenuSubrect(48, 0, menu_w - (48*2), textHeight, (Window_xSize / 2) - (destTextWidth / 2), 0, textScale);
-
-        // Active forcepowers/items
-        std3D_DrawMenuSubrect(menu_w - 48, 0, 48, 128, Window_xSize - (48*hudScale), 0, hudScale);
-    }
-
-    glActiveTexture(GL_TEXTURE0 + 4);
-    glBindTexture(GL_TEXTURE_2D, blank_tex);
-    glActiveTexture(GL_TEXTURE0 + 3);
-    glBindTexture(GL_TEXTURE_2D, blank_tex);
-    glActiveTexture(GL_TEXTURE0 + 2);
-    glBindTexture(GL_TEXTURE_2D, blank_tex);
-    glActiveTexture(GL_TEXTURE0 + 1);
-    glBindTexture(GL_TEXTURE_2D, blank_tex);
-    glActiveTexture(GL_TEXTURE0 + 0);
-    glBindTexture(GL_TEXTURE_2D, blank_tex);
-    
-    glActiveTexture(GL_TEXTURE0 + 0);
-    glBindTexture(GL_TEXTURE_2D, Video_menuTexId);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, Video_menuBuffer.format.width, Video_menuBuffer.format.height, GL_RED, GL_UNSIGNED_BYTE, Video_menuBuffer.sdlSurface->pixels);
-
-    //GLushort data_elements[32 * 3];
-    glActiveTexture(GL_TEXTURE0 + 1);
-    glBindTexture(GL_TEXTURE_2D, displaypal_texture);
-
-    glActiveTexture(GL_TEXTURE0 + 0);
     glUniform1i(programMenu_uniform_tex, 0);
     glUniform1i(programMenu_uniform_displayPalette, 1);
-
-    // PNG menu background support
-    glUniform1i(programMenu_uniform_pngBackground, 2);
-    glUniform1i(programMenu_uniform_pngMask, 3);
-    glUniform2f(
-        programMenu_uniform_pngUvScale,
-        (float)Video_menuBuffer.format.width / 640.0f,
-        (float)Video_menuBuffer.format.height / 480.0f
-    );
-
-    int usePngMenuBackground =
-        jkGuiRend_IsMenuActive() &&
-        !jkCutscene_isRendering &&
-        GL_tmpTrisAmt > 0 &&
-        std3D_pngMenuTexture != 0 &&
-        std3D_pngMenuMaskTexture != 0;
-
-    glUniform1i(
-        programMenu_uniform_usePngBackground,
-        usePngMenuBackground
-    );
-
-    if (usePngMenuBackground)
-    {
-        glActiveTexture(GL_TEXTURE2);
-        glBindTexture(GL_TEXTURE_2D, std3D_pngMenuTexture);
-
-        glActiveTexture(GL_TEXTURE3);
-        glBindTexture(GL_TEXTURE_2D, std3D_pngMenuMaskTexture);
-
-        glActiveTexture(GL_TEXTURE0);
-    }
-
-    D3DVERTEX* vertexes = GL_tmpVertices;
-
-    glBindBuffer(GL_ARRAY_BUFFER, menu_vbo_all);
-    glBufferData(GL_ARRAY_BUFFER, GL_tmpVerticesAmt * sizeof(D3DVERTEX), GL_tmpVertices, GL_STREAM_DRAW);
-    glVertexAttribPointer(
-        programMenu_attribute_coord3d, // attribute
-        3,                 // number of elements per vertex, here (x,y,z)
-        GL_FLOAT,          // the type of each element
-        GL_FALSE,          // normalize fixed-point data?
-        sizeof(D3DVERTEX),                 // data stride
-        (GLvoid*)offsetof(D3DVERTEX, x)                  // offset of first element
-    );
-    
-    glVertexAttribPointer(
-        programMenu_attribute_v_color, // attribute
-        4,                 // number of elements per vertex, here (R,G,B,A)
-        GL_UNSIGNED_BYTE,  // the type of each element
-        GL_TRUE,          // normalize fixed-point data?
-        sizeof(D3DVERTEX),                 // no extra data between each position
-        (GLvoid*)offsetof(D3DVERTEX, color) // offset of first element
-    );
-
-    /*glVertexAttribPointer(
-        std3D_texFboStage.attribute_v_light, // attribute
-        1,                 // number of elements per vertex, here (L)
-        GL_FLOAT,  // the type of each element
-        GL_FALSE,          // normalize fixed-point data?
-        sizeof(D3DVERTEX),                 // no extra data between each position
-        (GLvoid*)offsetof(D3DVERTEX, lightLevel) // offset of first element
-    );*/
-
-    glVertexAttribPointer(
-        programMenu_attribute_v_uv,    // attribute
-        2,                 // number of elements per vertex, here (U,V)
-        GL_FLOAT,          // the type of each element
-        GL_FALSE,          // take our values as-is
-        sizeof(D3DVERTEX),                 // no extra data between each position
-        (GLvoid*)offsetof(D3DVERTEX, tu)                  // offset of first element
-    );
 
     glEnableVertexAttribArray(programMenu_attribute_coord3d);
     glEnableVertexAttribArray(programMenu_attribute_v_color);
     glEnableVertexAttribArray(programMenu_attribute_v_uv);
 
+    // 1. Optional HD PNG menu background + opaque panel backing rects
+    rgbaBatch.curTex = 0;
+    rgbaBatch.quadCount = 0;
+    if (programMenu_uniform_rgbaMode >= 0)
+        glUniform1i(programMenu_uniform_rgbaMode, 1);
+#ifdef STD3D_SUPPORTS_HD_ASSETS
+    jkGuiRend_EmitMenuBackground(presentW, presentH, std3D_EmitMenuRgbaQuadCb, &rgbaBatch);
+    std3D_FlushMenuRgbaBatch(&rgbaBatch);
+#endif
+
+    // 2. Offscreen 3D sub-canvas composite (e.g. multiplayer character preview)
+    if (!jkGame_isDDraw &&
+        !jkCutscene_isRendering &&
+        std3D_menuOffscreenComposite.bValid &&
+        std3D_menuOffscreenComposite.pDst == &Video_menuBuffer &&
+        std3D_menuOffscreenComposite.pSrc &&
+#ifdef NO_JK_MMAP
+        (std3D_menuOffscreenComposite.pSrc->usageFlags & STDVBUFFER_USAGE_OFFSCREEN_3D) &&
+#endif
+        std3D_offscreenFb.characterPreviewReady &&
+        std3D_offscreenFb.characterPreview.tex)
     {
+        const tVBuffer* pSrcVBuf = std3D_menuOffscreenComposite.pSrc;
+        float srcW = pSrcVBuf->format.width > 0 ? (float)pSrcVBuf->format.width : 1.0f;
+        float srcH = pSrcVBuf->format.height > 0 ? (float)pSrcVBuf->format.height : 1.0f;
+        float u0 = (float)std3D_menuOffscreenComposite.srcRect.x / srcW;
+        float v0 = 1.0f - ((float)std3D_menuOffscreenComposite.srcRect.y / srcH);
+        float u1 = (float)(std3D_menuOffscreenComposite.srcRect.x + std3D_menuOffscreenComposite.srcRect.width) / srcW;
+        float v1 = 1.0f - ((float)(std3D_menuOffscreenComposite.srcRect.y + std3D_menuOffscreenComposite.srcRect.height) / srcH);
 
-    float maxX, maxY, scaleX, scaleY, width, height;
+        flex_t menuX, menuY, menuW, menuH;
+        Video_GetMenuViewport(presentW, presentH, &menuX, &menuY, &menuW, &menuH);
+        float scaleMenuX = (float)menuW / 640.0f;
+        float scaleMenuY = (float)menuH / 480.0f;
+        float x0 = (float)menuX + (float)std3D_menuOffscreenComposite.dstRect.x * scaleMenuX;
+        float y0 = (float)menuY + (float)std3D_menuOffscreenComposite.dstRect.y * scaleMenuY;
+        float x1 = x0 + (float)std3D_menuOffscreenComposite.dstRect.width * scaleMenuX;
+        float y1 = y0 + (float)std3D_menuOffscreenComposite.dstRect.height * scaleMenuY;
 
-    scaleX = 1.0/((double)Window_xSize / 2.0);
-    scaleY = 1.0/((double)Window_ySize / 2.0);
-    maxX = 1.0;
-    maxY = 1.0;
-    width = Window_xSize;
-    height = Window_ySize;
-    
-    float d3dmat[16] = {
-       maxX*scaleX,      0,                                          0,      0, // right
-       0,                                       -maxY*scaleY,               0,      0, // up
-       0,                                       0,                                          1,     0, // forward
-       -(width/2)*scaleX,  (height/2)*scaleY,     -1,      1  // pos
-    };
-    
-    glUniformMatrix4fv(programMenu_uniform_mvp, 1, GL_FALSE, d3dmat);
-    glViewport(0, 0, width, height);
-
+        glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+        std3D_EmitMenuRgbaQuadCb(std3D_offscreenFb.characterPreview.tex, x0, y0, x1, y1, u0, v0, u1, v1, 255, 255, 255, 255, &rgbaBatch);
+        std3D_FlushMenuRgbaBatch(&rgbaBatch);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     }
 
-    // Draw the PNG fullscreen, scaling to screen height and cropping horizontally.
-    if (usePngMenuBackground &&
-        std3D_pngMenuWidth > 0 &&
-        std3D_pngMenuHeight > 0)
+    // 3. 8-bit paletted Video_menuBuffer layer (menus, cutscenes, or in-game HUD)
+    GL_tmpVerticesAmt = 0;
+    GL_tmpTrisAmt = 0;
+    Video_EmitMenuOrHudSubrects(presentW, presentH, 0, jkGame_isDDraw ? rdsw_bWorldPresented : 0, std3D_MenuSubrectEmitCb, NULL);
+
+    if (GL_tmpTrisAmt > 0)
     {
-        float screenAspect =
-            (float)Window_xSize / (float)Window_ySize;
-
-        float pngAspect =
-            (float)std3D_pngMenuWidth / (float)std3D_pngMenuHeight;
-
-        // Identify traditional 4:3 PNGs so they remain centered.
-        int isTraditionalPng = pngAspect <= (4.0f / 3.0f + 0.01f);
-
-        // Preserve height-based scaling for widescreen PNGs.
-        // This keeps the central 4:3 artwork aligned with the GUI
-        // while allowing additional artwork to extend horizontally.
-        float cropX = screenAspect / pngAspect;
-        float cropY = 1.0f;
-
-        // Center traditional 4:3 PNGs without stretching or cropping.
-        // Clear the background to black for centered traditional PNGs.
-        if (isTraditionalPng && screenAspect > (4.0f / 3.0f))
+        if (programMenu_uniform_rgbaMode >= 0)
+            glUniform1i(programMenu_uniform_rgbaMode, 0);
+        if (programMenu_uniform_menuBilinear >= 0)
         {
-            GLfloat previousClearColor[4];
-            glGetFloatv(GL_COLOR_CLEAR_VALUE, previousClearColor);
-
-            glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
-            glClear(GL_COLOR_BUFFER_BIT);
-
-            glClearColor(
-                previousClearColor[0],
-                previousClearColor[1],
-                previousClearColor[2],
-                previousClearColor[3]
-            );
-        }
-        float pngLeft = 0.0f;
-        float pngRight = (float)Window_xSize;
-
-        if (isTraditionalPng && screenAspect > (4.0f / 3.0f))
-        {
-            float pngDisplayWidth = (float)Window_ySize * (4.0f / 3.0f);
-
-            pngLeft = ((float)Window_xSize - pngDisplayWidth) * 0.5f;
-            pngRight = pngLeft + pngDisplayWidth;
-
-            cropX = 1.0f;
-            cropY = 1.0f;
+            int useBilinear = jkCutscene_isRendering ? !jkPlayer_bNearestCutscenes : !jkPlayer_bNearestMenuHud;
+            glUniform1i(programMenu_uniform_menuBilinear, useBilinear);
         }
 
-        D3DVERTEX fullscreenVertices[4] = { 0 };
-
-        fullscreenVertices[0].x = pngLeft;
-        fullscreenVertices[0].y = 0.0f;
-        fullscreenVertices[0].tu = 0.0f;
-        fullscreenVertices[0].tv = 0.0f;
-
-        fullscreenVertices[1].x = pngLeft;
-        fullscreenVertices[1].y = (float)Window_ySize;
-        fullscreenVertices[1].tu = 0.0f;
-        fullscreenVertices[1].tv = 1.0f;
-
-        fullscreenVertices[2].x = pngRight;
-        fullscreenVertices[2].y = (float)Window_ySize;
-        fullscreenVertices[2].tu = 1.0f;
-        fullscreenVertices[2].tv = 1.0f;
-
-        fullscreenVertices[3].x = pngRight;
-        fullscreenVertices[3].y = 0.0f;
-        fullscreenVertices[3].tu = 1.0f;
-        fullscreenVertices[3].tv = 0.0f;
-
-        for (int i = 0; i < 4; i++)
-        {
-            fullscreenVertices[i].color = 0xFFFFFFFF;
-        }
-
-        const GLushort fullscreenIndices[6] = {
-            1, 0, 2,
-            0, 3, 2
-        };
-
-        glUniform1i(programMenu_uniform_usePngBackground, 0);
-        glUniform1i(programMenu_uniform_pngFullscreen, 1);
-        glUniform2f(programMenu_uniform_pngCropScale, cropX, cropY);
-
-        glActiveTexture(GL_TEXTURE2);
-        glBindTexture(GL_TEXTURE_2D, std3D_pngMenuTexture);
-        glActiveTexture(GL_TEXTURE0);
+        glActiveTexture(GL_TEXTURE0 + 1);
+        glBindTexture(GL_TEXTURE_2D, displaypal_texture);
+        glActiveTexture(GL_TEXTURE0 + 0);
+        GLuint menuTexId = std3D_SyncVBuffer(&Video_menuBuffer);
+        glBindTexture(GL_TEXTURE_2D, menuTexId ? menuTexId : blank_tex);
 
         glBindBuffer(GL_ARRAY_BUFFER, menu_vbo_all);
-        glBufferData(
-            GL_ARRAY_BUFFER,
-            sizeof(fullscreenVertices),
-            fullscreenVertices,
-            GL_STREAM_DRAW
-        );
+        glBufferData(GL_ARRAY_BUFFER, GL_tmpVerticesAmt * sizeof(D3DVERTEX), GL_tmpVertices, GL_STREAM_DRAW);
+        glVertexAttribPointer(programMenu_attribute_coord3d, 3, GL_FLOAT, GL_FALSE, sizeof(D3DVERTEX), (GLvoid*)offsetof(D3DVERTEX, x));
+        glVertexAttribPointer(programMenu_attribute_v_color, 4, GL_UNSIGNED_BYTE, GL_TRUE, sizeof(D3DVERTEX), (GLvoid*)offsetof(D3DVERTEX, color));
+        glVertexAttribPointer(programMenu_attribute_v_uv, 2, GL_FLOAT, GL_FALSE, sizeof(D3DVERTEX), (GLvoid*)offsetof(D3DVERTEX, tu));
 
+        for (size_t j = 0; j < GL_tmpTrisAmt; j++)
+        {
+            menu_data_elements[(j * 3) + 0] = GL_tmpTris[j].v1;
+            menu_data_elements[(j * 3) + 1] = GL_tmpTris[j].v2;
+            menu_data_elements[(j * 3) + 2] = GL_tmpTris[j].v3;
+        }
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, menu_ibo_triangle);
-        glBufferData(
-            GL_ELEMENT_ARRAY_BUFFER,
-            sizeof(fullscreenIndices),
-            fullscreenIndices,
-            GL_STREAM_DRAW
-        );
-
-        // Configure vertex attributes for the fullscreen quad.
-        glVertexAttribPointer(
-            programMenu_attribute_coord3d,
-            3, GL_FLOAT, GL_FALSE,
-            sizeof(D3DVERTEX),
-            (GLvoid*)offsetof(D3DVERTEX, x)
-        );
-
-        glVertexAttribPointer(
-            programMenu_attribute_v_color,
-            4, GL_UNSIGNED_BYTE, GL_TRUE,
-            sizeof(D3DVERTEX),
-            (GLvoid*)offsetof(D3DVERTEX, color)
-        );
-
-        glVertexAttribPointer(
-            programMenu_attribute_v_uv,
-            2, GL_FLOAT, GL_FALSE,
-            sizeof(D3DVERTEX),
-            (GLvoid*)offsetof(D3DVERTEX, tu)
-        );
-
-        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
-
-        // composite the multiplayer character preview over the fullscreen PNG.
-        if (jkGuiBuildMulti_bRendering)
-        {
-            glUniform1i(programMenu_uniform_pngFullscreen, 0);
-            glUniform1i(programMenu_uniform_pngCharacterPreview, 1);
-
-            glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_2D, std3D_pFb->tex0);
-
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-            // Reuse the fullscreen quad already uploaded for the PNG.
-            glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
-
-            // Restore the indexed GUI texture and normal shader mode.
-            glBindTexture(GL_TEXTURE_2D, Video_menuTexId);
-            glUniform1i(programMenu_uniform_pngCharacterPreview, 0);
-        }
-
-        // Restore the original GUI rendering mode.
-        glUniform1i(programMenu_uniform_pngFullscreen, 0);
-        glUniform1i(
-            programMenu_uniform_usePngBackground,
-            usePngMenuBackground
-        );
-
-        glBindBuffer(GL_ARRAY_BUFFER, menu_vbo_all);
-        glBufferData(
-            GL_ARRAY_BUFFER,
-            GL_tmpVerticesAmt * sizeof(D3DVERTEX),
-            GL_tmpVertices,
-            GL_STREAM_DRAW
-        );
-    }
-    
-    rdTri* tris = GL_tmpTris;
-    
-    rdDDrawSurface* last_tex = (rdDDrawSurface*)(intptr_t)-1;
-    int last_tex_idx = 0;
-    //GLushort* data_elements = malloc(sizeof(GLushort) * 3 * GL_tmpTrisAmt);
-    for (int j = 0; j < GL_tmpTrisAmt; j++)
-    {
-        menu_data_elements[(j*3)+0] = tris[j].v1;
-        menu_data_elements[(j*3)+1] = tris[j].v2;
-        menu_data_elements[(j*3)+2] = tris[j].v3;
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, GL_tmpTrisAmt * 3 * sizeof(GLushort), menu_data_elements, GL_STREAM_DRAW);
+        glDrawElements(GL_TRIANGLES, (GLsizei)(GL_tmpTrisAmt * 3), GL_UNSIGNED_SHORT, 0);
     }
 
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, menu_ibo_triangle);
-    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GL_tmpTrisAmt * 3 * sizeof(GLushort), menu_data_elements, GL_STREAM_DRAW);
-
-    // Perf: draw the count just uploaded. Asking GL for the buffer's size makes the
-    // CPU wait for the GPU, every frame.
-    glDrawElements(GL_TRIANGLES, (GLsizei)(GL_tmpTrisAmt * 3), GL_UNSIGNED_SHORT, 0);
-
-    glUniform1i(programMenu_uniform_usePngBackground, 0);
-
-    if (usePngMenuBackground)
-    {
-        glActiveTexture(GL_TEXTURE2);
-        glBindTexture(GL_TEXTURE_2D, 0);
-
-        glActiveTexture(GL_TEXTURE3);
-        glBindTexture(GL_TEXTURE_2D, 0);
-
-        glActiveTexture(GL_TEXTURE0);
-    }
+    // 4. Retained HD PNG menu font glyphs
+#ifdef STD3D_SUPPORTS_HD_ASSETS
+    if (programMenu_uniform_rgbaMode >= 0)
+        glUniform1i(programMenu_uniform_rgbaMode, 1);
+    rgbaBatch.curTex = 0;
+    rgbaBatch.quadCount = 0;
+    jkGuiRend_EmitPngFontGlyphs(presentW, presentH, std3D_EmitMenuRgbaQuadCb, &rgbaBatch);
+    std3D_FlushMenuRgbaBatch(&rgbaBatch);
+#endif
+    if (programMenu_uniform_rgbaMode >= 0)
+        glUniform1i(programMenu_uniform_rgbaMode, 0);
 
     glDisableVertexAttribArray(programMenu_attribute_v_uv);
     glDisableVertexAttribArray(programMenu_attribute_v_color);
@@ -2121,17 +1858,18 @@ void std3D_DrawMapOverlay()
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glDepthFunc(GL_ALWAYS);
     glUseProgram(programMenu);
+    if (programMenu_uniform_rgbaMode >= 0)
+        glUniform1i(programMenu_uniform_rgbaMode, 0);
+    if (programMenu_uniform_menuBilinear >= 0)
+        glUniform1i(programMenu_uniform_menuBilinear, jkPlayer_bNearestMenuHud ? 0 : 1);
     
-    float menu_w = (double)Window_xSize;
-    float menu_h = (double)Window_ySize;
-
     if (!jkGame_isDDraw)
     {
         return;
     }
 
-    menu_w = Video_menuBuffer.format.width;
-    menu_h = Video_menuBuffer.format.height;
+    float menu_w = Video_menuBuffer.format.width;
+    float menu_h = Video_menuBuffer.format.height;
 
     GL_tmpVerticesAmt = 0;
     GL_tmpTrisAmt = 0;
@@ -2151,8 +1889,10 @@ void std3D_DrawMapOverlay()
     glBindTexture(GL_TEXTURE_2D, blank_tex);
     
     glActiveTexture(GL_TEXTURE0 + 0);
-    glBindTexture(GL_TEXTURE_2D, Video_overlayTexId);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, Video_overlayMapBuffer.format.width, Video_overlayMapBuffer.format.height, GL_RED, GL_UNSIGNED_BYTE, Video_overlayMapBuffer.sdlSurface->pixels);
+    GLuint overlayTexId = std3D_SyncVBuffer(&Video_overlayMapBuffer);
+    if (!overlayTexId)
+        return;
+    glBindTexture(GL_TEXTURE_2D, overlayTexId);
 
     glActiveTexture(GL_TEXTURE0 + 1);
     glBindTexture(GL_TEXTURE_2D, displaypal_texture);
@@ -2160,6 +1900,11 @@ void std3D_DrawMapOverlay()
     glActiveTexture(GL_TEXTURE0 + 0);
     glUniform1i(programMenu_uniform_tex, 0);
     glUniform1i(programMenu_uniform_displayPalette, 1);
+    if (programMenu_uniform_menuBilinear >= 0)
+    {
+        int useBilinear = jkCutscene_isRendering ? !jkPlayer_bNearestCutscenes : !jkPlayer_bNearestMenuHud;
+        glUniform1i(programMenu_uniform_menuBilinear, useBilinear);
+    }
 
     D3DVERTEX* vertexes = GL_tmpVertices;
     glBindBuffer(GL_ARRAY_BUFFER, menu_vbo_all);
@@ -2199,13 +1944,19 @@ void std3D_DrawMapOverlay()
     {
 
     float maxX, maxY, scaleX, scaleY, width, height;
+    int presentW = 640, presentH = 480;
+    stdDisplay_GetPresentSize(&presentW, &presentH);
+    int vpX = 0, vpY = 0, vpW = presentW, vpH = presentH;
+    if (jkGame_isDDraw && !jkCutscene_isRendering) {
+        Video_GetGameplayViewport(presentW, presentH, &vpX, &vpY, &vpW, &vpH);
+    }
 
-    scaleX = 1.0/((double)Window_xSize / 2.0);
-    scaleY = 1.0/((double)Window_ySize / 2.0);
+    scaleX = 1.0/((double)vpW / 2.0);
+    scaleY = 1.0/((double)vpH / 2.0);
     maxX = 1.0;
     maxY = 1.0;
-    width = Window_xSize;
-    height = Window_ySize;
+    width = vpW;
+    height = vpH;
     
     float d3dmat[16] = {
        maxX*scaleX,      0,                                          0,      0, // right
@@ -2215,7 +1966,7 @@ void std3D_DrawMapOverlay()
     };
     
     glUniformMatrix4fv(programMenu_uniform_mvp, 1, GL_FALSE, d3dmat);
-    glViewport(0, 0, width, height);
+    glViewport(vpX, presentH - (vpY + vpH), vpW, vpH);
 
     }
     
@@ -2253,19 +2004,21 @@ void std3D_DrawUIBitmapRGBA(stdBitmap* pBmp, int mipIdx, flex_t dstX, flex_t dst
         std3D_AddBitmapToTextureCache(pBmp, mipIdx, !(pBmp->palFmt & 1), 0);
     }
 
-    if (jkGuiBuildMulti_bRendering) {
-        internalWidth = 640.0;
-        internalHeight = 480.0;
+    int presentW = 640, presentH = 480;
+    stdDisplay_GetPresentSize(&presentW, &presentH);
+    int targetW = presentW;
+    int targetH = presentH;
+    if (jkGame_isDDraw) {
+        int vpX, vpY;
+        Video_GetGameplayViewport(presentW, presentH, &vpX, &vpY, &targetW, &targetH);
     }
 
-    double scaleX_ = (double)Window_xSize/(double)internalWidth;
-    double scaleY_ = (double)Window_ySize/(double)internalHeight;
+    double scaleX_ = (double)targetW/(double)internalWidth;
+    double scaleY_ = (double)targetH/(double)internalHeight;
 
     dstX *= scaleX_;
     dstY *= scaleY_;
 
-    //double tex_w = (double)Window_xSize;
-    //double tex_h = (double)Window_ySize;
     double tex_w = pBmp->mipSurfaces[0]->format.width;
     double tex_h = pBmp->mipSurfaces[0]->format.height;
 
@@ -2286,20 +2039,18 @@ void std3D_DrawUIBitmapRGBA(stdBitmap* pBmp, int mipIdx, flex_t dstX, flex_t dst
 
     if (scaleX == 0.0 && scaleY == 0.0)
     {
-        w_dst = (w / tex_w) * (double)Window_xSize;
-        h_dst = (h / tex_h) * (double)Window_ySize;
+        w_dst = (w / tex_w) * (double)targetW;
+        h_dst = (h / tex_h) * (double)targetH;
 
-        dstX = (dstX / tex_w) * (double)Window_xSize;
-        dstY = (dstY / tex_h) * (double)Window_ySize;
+        dstX = (dstX / tex_w) * (double)targetW;
+        dstY = (dstY / tex_h) * (double)targetH;
 
         scaleX = 1.0;
         scaleY = 1.0;
     }
 
-    double dstScaleX = scaleX;
-    double dstScaleY = scaleY;
-    dstScaleX *= scaleX_;
-    dstScaleY *= scaleY_;
+    double dstScaleX = scaleX * scaleX_;
+    double dstScaleY = scaleY * scaleY_;
 
     double u1 = (x / tex_w);
     double u2 = ((x+w) / tex_w);
@@ -2323,7 +2074,7 @@ void std3D_DrawUIBitmapRGBA(stdBitmap* pBmp, int mipIdx, flex_t dstX, flex_t dst
     if (dstY + (dstScaleY * h_dst) < 0.0 || dstX + (dstScaleX * w_dst) < 0.0) {
         return;
     }
-    if (dstY > Window_ySize || dstX > Window_xSize) {
+    if (dstY > targetH || dstX > targetW) {
         return;
     }
 
@@ -2406,19 +2157,21 @@ void std3D_DrawUIClearedRectRGBA(uint8_t color_r, uint8_t color_g, uint8_t color
     float internalHeight = Video_menuBuffer.format.height;
     if (!internalWidth || !internalHeight) return;
 
-    if (jkGuiBuildMulti_bRendering) {
-        internalWidth = 640.0;
-        internalHeight = 480.0;
+    int presentW = 640, presentH = 480;
+    stdDisplay_GetPresentSize(&presentW, &presentH);
+    int targetW = presentW;
+    int targetH = presentH;
+    if (jkGame_isDDraw) {
+        int vpX, vpY;
+        Video_GetGameplayViewport(presentW, presentH, &vpX, &vpY, &targetW, &targetH);
     }
 
-    double scaleX = (double)Window_xSize/(double)internalWidth;
-    double scaleY = (double)Window_ySize/(double)internalHeight;
+    double scaleX = (double)targetW/(double)internalWidth;
+    double scaleY = (double)targetH/(double)internalHeight;
 
     dstX *= scaleX;
     dstY *= scaleY;
 
-    //double tex_w = (double)Window_xSize;
-    //double tex_h = (double)Window_ySize;
     double tex_w = dstRect->width;
     double tex_h = dstRect->height;
     if (!tex_w || !tex_h) return;
@@ -2530,25 +2283,22 @@ void std3D_DrawUIRenderList()
 
     float maxX, maxY, scaleX, scaleY, width, height;
 
-    float internalWidth = Window_xSize;//Video_menuBuffer.format.width;
-    float internalHeight = Window_ySize;//Video_menuBuffer.format.height;
-
-    if (jkGuiBuildMulti_bRendering) {
-        internalWidth = 640.0;
-        internalHeight = 480.0;
+    int presentW = 640, presentH = 480;
+    stdDisplay_GetPresentSize(&presentW, &presentH);
+    int vpX = 0, vpY = 0, vpW = presentW, vpH = presentH;
+    if (jkGame_isDDraw) {
+        Video_GetGameplayViewport(presentW, presentH, &vpX, &vpY, &vpW, &vpH);
     }
+
+    float internalWidth = vpW;
+    float internalHeight = vpH;
 
     maxX = 1.0;
     maxY = 1.0;
     scaleX = 1.0/((double)internalWidth / 2.0);
     scaleY = 1.0/((double)internalHeight / 2.0);
-    width = Window_xSize;
-    height = Window_ySize;
-
-    if (jkGuiBuildMulti_bRendering) {
-        width = 640;
-        height = 480;
-    }
+    width = vpW;
+    height = vpH;
 
     // JKDF2's vertical FOV is fixed with their projection, for whatever reason. 
     // This ends up resulting in the view looking squished vertically at wide/ultrawide aspect ratios.
@@ -2577,7 +2327,7 @@ void std3D_DrawUIRenderList()
     };
     
     glUniformMatrix4fv(std3D_uiProgram.uniform_mvp, 1, GL_FALSE, d3dmat);
-    glViewport(0, 0, width, height);
+    glViewport(vpX, presentH - (vpY + vpH), vpW, vpH);
     glUniform2f(std3D_uiProgram.uniform_iResolution, internalWidth, internalHeight);
 
     float param1 = 1.0;
@@ -2650,11 +2400,15 @@ void std3D_DrawUIRenderList()
     int do_batch = 0;
 
     int tex_id = tris[0].texture;
+    GLint uiFilter = jkPlayer_bNearestMenuHud ? GL_NEAREST : GL_LINEAR;
     glActiveTexture(GL_TEXTURE0 + 0);
     if (tex_id == 0)
         glBindTexture(GL_TEXTURE_2D, blank_tex_white);
-    else
+    else {
         glBindTexture(GL_TEXTURE_2D, tex_id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, uiFilter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, uiFilter);
+    }
 
     if (tris[0].flags) {
         glUniform1f(std3D_uiProgram.uniform_param1, 1.0);
@@ -2684,8 +2438,11 @@ void std3D_DrawUIRenderList()
             glActiveTexture(GL_TEXTURE0 + 0);
             if (tex_id == 0)
                 glBindTexture(GL_TEXTURE_2D, blank_tex_white);
-            else
+            else {
                 glBindTexture(GL_TEXTURE_2D, tex_id);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, uiFilter);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, uiFilter);
+            }
 
             if (tris[j].flags) {
                 glUniform1f(std3D_uiProgram.uniform_param1, 1.0);
@@ -2836,7 +2593,15 @@ void std3D_DrawSimpleTex(std3DSimpleTexStage* pStage, std3DIntermediateFbo* pFbo
     };
     
     glUniformMatrix4fv(pStage->uniform_mvp, 1, GL_FALSE, d3dmat);
-    glViewport(0, 0, width, height);
+    if (pFbo == &std3D_pFb->window) {
+        int presentW = 640, presentH = 480, vpX = 0, vpY = 0, vpW = 640, vpH = 480;
+        stdDisplay_GetPresentSize(&presentW, &presentH);
+        Video_GetGameplayViewport(presentW, presentH, &vpX, &vpY, &vpW, &vpH);
+        glViewport(vpX, presentH - (vpY + vpH), vpW, vpH);
+    }
+    else {
+        glViewport(0, 0, width, height);
+    }
     glUniform2f(pStage->uniform_iResolution, pFbo->iw, pFbo->ih);
 
     glUniform1f(pStage->uniform_param1, param1);
@@ -2888,15 +2653,118 @@ void std3D_DrawSimpleTex(std3DSimpleTexStage* pStage, std3DIntermediateFbo* pFbo
     //glBindTexture(GL_TEXTURE_2D, 0);
 }
 
+// Added: resolve an offscreen sub-canvas FBO (albedo + emissive + optional bloom) into pFb->characterPreview
+// with premultiplied alpha so it can be composited cleanly onto any menu background.
+static void std3D_ResolveOffscreenFb(std3DFramebuffer* pFb, int32_t logicalW)
+{
+    if (!pFb || !pFb->fbo || pFb->w <= 0 || pFb->h <= 0)
+        return;
+
+    pFb->characterPreviewReady = 0;
+    std3DIntermediateFbo* preview = &pFb->characterPreview;
+    if (!preview->fbo || preview->w != pFb->w || preview->h != pFb->h)
+    {
+        if (preview->fbo)
+            std3D_deleteIntermediateFbo(preview);
+
+        std3D_generateIntermediateFbo(pFb->w, pFb->h, preview, 0);
+        glBindFramebuffer(GL_FRAMEBUFFER, preview->fbo);
+        if (!preview->fbo || !preview->tex || glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        {
+            std3D_deleteIntermediateFbo(preview);
+            memset(preview, 0, sizeof(*preview));
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            return;
+        }
+    }
+
+    glEnable(GL_BLEND);
+    glBlendEquation(GL_FUNC_ADD);
+    glBindFramebuffer(GL_FRAMEBUFFER, preview->fbo);
+    glViewport(0, 0, preview->w, preview->h);
+
+    GLfloat oldClearColor[4];
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, oldClearColor);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glClearColor(oldClearColor[0], oldClearColor[1], oldClearColor[2], oldClearColor[3]);
+
+    int draw_bloom = jkPlayer_enableBloom && (pFb->enable_extra & 1);
+    if (draw_bloom)
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, pFb->blur1.fbo);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindFramebuffer(GL_FRAMEBUFFER, pFb->blur2.fbo);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindFramebuffer(GL_FRAMEBUFFER, pFb->blur3.fbo);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindFramebuffer(GL_FRAMEBUFFER, pFb->blur4.fbo);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+
+    GLint gameplayFilter = jkPlayer_bNearestGameplay ? GL_NEAREST : GL_LINEAR;
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, pFb->tex0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gameplayFilter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gameplayFilter);
+    std3D_DrawSimpleTex(&std3D_texFboStage, preview, pFb->tex0, 0, 0, 1.0, 1.0, jkPlayer_gamma, 0);
+
+    float rad_scale = (logicalW > 0) ? ((float)pFb->w / (float)logicalW) : 1.0f;
+    if (!draw_bloom)
+    {
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, pFb->tex1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gameplayFilter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gameplayFilter);
+        std3D_DrawSimpleTex(&std3D_texFboStage, preview, pFb->tex1, 0, 0, 1.0, 1.0, jkPlayer_gamma, 0);
+    }
+    else
+    {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, pFb->tex1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+        std3D_DrawSimpleTex(&std3D_blurStage, &pFb->blur1, pFb->tex1, 0, 0, 16.0, 3.0, 2.0 * rad_scale, 1);
+        std3D_DrawSimpleTex(&std3D_blurStage, &pFb->blur2, pFb->blur1.tex, 0, 0, 16.0, 3.0, 2.0 * rad_scale, 1);
+        std3D_DrawSimpleTex(&std3D_blurStage, &pFb->blur3, pFb->blur2.tex, 0, 0, 16.0, 3.0, 2.0 * rad_scale, 1);
+        std3D_DrawSimpleTex(&std3D_blurStage, &pFb->blur4, pFb->blur3.tex, 0, 0, 16.0, 3.0, 2.0 * rad_scale, 1);
+
+        float bloom_intensity = 1.0f;
+        glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE, GL_ZERO, GL_ONE);
+        std3D_DrawSimpleTex(&std3D_texFboStage, preview, pFb->tex1, 0, 0, 1.0, 1.5, jkPlayer_gamma, 0);
+        std3D_DrawSimpleTex(&std3D_texFboStage, preview, pFb->blur1.tex, 0, 0, 1.0, bloom_intensity * 1.5, jkPlayer_gamma, 0);
+        std3D_DrawSimpleTex(&std3D_texFboStage, preview, pFb->blur2.tex, 0, 0, 1.0, bloom_intensity * 1.0, jkPlayer_gamma, 0);
+        std3D_DrawSimpleTex(&std3D_texFboStage, preview, pFb->blur3.tex, 0, 0, 1.0, bloom_intensity * 1.0, jkPlayer_gamma, 0);
+        std3D_DrawSimpleTex(&std3D_texFboStage, preview, pFb->blur4.tex, 0, 0, 1.0, bloom_intensity * 0.8, jkPlayer_gamma, 0);
+    }
+
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    GL_tmpVerticesAmt = 0;
+    GL_tmpTrisAmt = 0;
+    pFb->characterPreviewReady = 1;
+}
+
 void std3D_DrawSceneFbo()
 {
-    //printf("Draw scene FBO\n");
     glEnable(GL_BLEND);
-    
     glBlendEquation(GL_FUNC_ADD);
 
-    glBindFramebuffer(GL_FRAMEBUFFER, std3D_pFb->window.fbo);
-    glClear( GL_COLOR_BUFFER_BIT );
+    int presentW = 640, presentH = 480;
+    stdDisplay_GetPresentSize(&presentW, &presentH);
+    std3DIntermediateFbo* sceneOutput = &std3D_pFb->window;
+    glBindFramebuffer(GL_FRAMEBUFFER, sceneOutput->fbo);
+    glViewport(0, 0, presentW, presentH);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    if (!jkGame_isDDraw)
+    {
+        return;
+    }
 
     static float frameNum = 1.0;
     //frameNum += (rand() % 16);
@@ -2913,15 +2781,12 @@ void std3D_DrawSceneFbo()
         draw_ssao = 0;
     }
 
-    if (!jkGame_isDDraw && !jkGuiBuildMulti_bRendering)
-    {
-        return;
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+    if (Window_bRenderProbe) {
+        std3D_probeDrawBloom = draw_bloom;
+        std3D_probeDrawSSAO = draw_ssao;
     }
-
-    if (jkGuiBuildMulti_bRendering) {
-        draw_ssao = 0;
-        //draw_bloom = 0;
-    }
+#endif
 
     if (draw_bloom)
     {
@@ -2933,8 +2798,6 @@ void std3D_DrawSceneFbo()
         glClear( GL_COLOR_BUFFER_BIT );
         glBindFramebuffer(GL_FRAMEBUFFER, std3D_pFb->blur4.fbo);
         glClear( GL_COLOR_BUFFER_BIT );
-        //glBindFramebuffer(GL_FRAMEBUFFER, std3D_pFb->blurBlend.fbo);
-        //glClear( GL_COLOR_BUFFER_BIT );
     }
 
     // Clear SSAO stuff
@@ -2951,27 +2814,48 @@ void std3D_DrawSceneFbo()
     if (!draw_ssao)
     {
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        std3D_DrawSimpleTex(&std3D_texFboStage, &std3D_pFb->window, std3D_pFb->tex0, 0, 0, 1.0, 1.0, jkPlayer_gamma, 0);
-        //std3D_DrawSimpleTex(&std3D_texFboStage, &std3D_pFb->window, std3D_pFb->tex1, 0, 0, 0.0, 1.0, jkPlayer_gamma, 0); // test emission output
+
+        GLint gameplayFilter = jkPlayer_bNearestGameplay ? GL_NEAREST : GL_LINEAR;
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, std3D_pFb->tex0);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gameplayFilter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gameplayFilter);
+        std3D_DrawSimpleTex(&std3D_texFboStage, sceneOutput, std3D_pFb->tex0, 0, 0, 1.0, 1.0, jkPlayer_gamma, 0);
     }
     else
     {
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         
-        std3D_DrawSimpleTex(&std3D_ssaoStage, &std3D_pFb->ssaoBlur1, std3D_pFb->tex2, std3D_pFb->tex3, tiledrand_texture, frameNum, 0.0, 0.0, 0); // test ssao output
+        std3D_DrawSimpleTex(&std3D_ssaoStage, &std3D_pFb->ssaoBlur1, std3D_pFb->tex2, std3D_pFb->tex3, tiledrand_texture, frameNum, 0.0, 0.0, 0);
         std3D_DrawSimpleTex(&std3D_blurStage, &std3D_pFb->ssaoBlur2, std3D_pFb->ssaoBlur1.tex, 0, 0, 14.0, 3.0, 1.0 * rad_scale, 1);
-        //std3D_DrawSimpleTex(&std3D_blurStage, &std3D_pFb->ssaoBlur3, std3D_pFb->ssaoBlur2.tex, 0, 0, 8.0, 3.0, 4.0);
 
         glBlendFunc(GL_SRC_ALPHA, GL_SRC_ALPHA);
-        std3D_DrawSimpleTex(&std3D_ssaoMixStage, &std3D_pFb->window, std3D_pFb->ssaoBlur2.tex, std3D_pFb->tex0, 0, 0.0, 0.0, jkPlayer_gamma, 0);
+        GLint gameplayFilter = jkPlayer_bNearestGameplay ? GL_NEAREST : GL_LINEAR;
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, std3D_pFb->tex0);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gameplayFilter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gameplayFilter);
+        std3D_DrawSimpleTex(&std3D_ssaoMixStage, sceneOutput, std3D_pFb->ssaoBlur2.tex, std3D_pFb->tex0, 0, 0.0, 0.0, jkPlayer_gamma, 0);
     }
 
     glBlendFunc(GL_SRC_ALPHA, GL_SRC_ALPHA);
+
     if (!draw_bloom)
-        std3D_DrawSimpleTex(&std3D_texFboStage, &std3D_pFb->window, std3D_pFb->tex1, 0, 0, 1.0, 1.0, jkPlayer_gamma, 0);
+    {
+        GLint gameplayFilter = jkPlayer_bNearestGameplay ? GL_NEAREST : GL_LINEAR;
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, std3D_pFb->tex1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, gameplayFilter);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, gameplayFilter);
+        std3D_DrawSimpleTex(&std3D_texFboStage, sceneOutput, std3D_pFb->tex1, 0, 0, 1.0, 1.0, jkPlayer_gamma, 0);
+    }
 
     if (draw_bloom)
     {
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, std3D_pFb->tex1);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         
         std3D_DrawSimpleTex(&std3D_blurStage, &std3D_pFb->blur1, std3D_pFb->tex1, 0, 0, 16.0, 3.0, 2.0 * rad_scale, 1);
@@ -2980,22 +2864,12 @@ void std3D_DrawSceneFbo()
         std3D_DrawSimpleTex(&std3D_blurStage, &std3D_pFb->blur4, std3D_pFb->blur3.tex, 0, 0, 16.0, 3.0, 2.0 * rad_scale, 1);
 
         float bloom_intensity = 1.0;
-        float bloom_gamma = 1.0;
         glBlendFunc(GL_SRC_ALPHA, GL_SRC_ALPHA);
-        /*std3D_DrawSimpleTex(&std3D_texFboStage, &std3D_pFb->blurBlend, std3D_pFb->tex1, 0, 0, 1.0, bloom_intensity * 1.0, bloom_gamma, 0);
-        std3D_DrawSimpleTex(&std3D_texFboStage, &std3D_pFb->blurBlend, std3D_pFb->blur1.tex, 0, 0, 1.0, bloom_intensity * 1.0, bloom_gamma, 0);
-        std3D_DrawSimpleTex(&std3D_texFboStage, &std3D_pFb->blurBlend, std3D_pFb->blur2.tex, 0, 0, 1.0, bloom_intensity * 1.2, bloom_gamma, 0);
-        std3D_DrawSimpleTex(&std3D_texFboStage, &std3D_pFb->blurBlend, std3D_pFb->blur3.tex, 0, 0, 1.0, bloom_intensity * 1.0, bloom_gamma, 0);
-        std3D_DrawSimpleTex(&std3D_texFboStage, &std3D_pFb->blurBlend, std3D_pFb->blur4.tex, 0, 0, 1.0, bloom_intensity * 1.2, bloom_gamma, 0);
-        */
-
-        glBlendFunc(GL_SRC_ALPHA, GL_SRC_ALPHA);
-        //std3D_DrawSimpleTex(&std3D_texFboStage, &std3D_pFb->window, std3D_pFb->blurBlend.tex, 0, 0, 1.0, 1.0, 1.0, 0);
-        std3D_DrawSimpleTex(&std3D_texFboStage, &std3D_pFb->window, std3D_pFb->tex1, 0, 0, 1.0, 1.5, jkPlayer_gamma, 0);
-        std3D_DrawSimpleTex(&std3D_texFboStage, &std3D_pFb->window, std3D_pFb->blur1.tex, 0, 0, 1.0, bloom_intensity * 1.5, jkPlayer_gamma, 0);
-        std3D_DrawSimpleTex(&std3D_texFboStage, &std3D_pFb->window, std3D_pFb->blur2.tex, 0, 0, 1.0, bloom_intensity * 1.0, jkPlayer_gamma, 0);
-        std3D_DrawSimpleTex(&std3D_texFboStage, &std3D_pFb->window, std3D_pFb->blur3.tex, 0, 0, 1.0, bloom_intensity * 1.0, jkPlayer_gamma, 0);
-        std3D_DrawSimpleTex(&std3D_texFboStage, &std3D_pFb->window, std3D_pFb->blur4.tex, 0, 0, 1.0, bloom_intensity * 0.8, jkPlayer_gamma, 0);
+        std3D_DrawSimpleTex(&std3D_texFboStage, sceneOutput, std3D_pFb->tex1, 0, 0, 1.0, 1.5, jkPlayer_gamma, 0);
+        std3D_DrawSimpleTex(&std3D_texFboStage, sceneOutput, std3D_pFb->blur1.tex, 0, 0, 1.0, bloom_intensity * 1.5, jkPlayer_gamma, 0);
+        std3D_DrawSimpleTex(&std3D_texFboStage, sceneOutput, std3D_pFb->blur2.tex, 0, 0, 1.0, bloom_intensity * 1.0, jkPlayer_gamma, 0);
+        std3D_DrawSimpleTex(&std3D_texFboStage, sceneOutput, std3D_pFb->blur3.tex, 0, 0, 1.0, bloom_intensity * 1.0, jkPlayer_gamma, 0);
+        std3D_DrawSimpleTex(&std3D_texFboStage, sceneOutput, std3D_pFb->blur4.tex, 0, 0, 1.0, bloom_intensity * 0.8, jkPlayer_gamma, 0);
     }
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 }
@@ -3055,7 +2929,12 @@ void std3D_DoTex(rdDDrawSurface* tex, rdTri* tri, int tris_left)
     }
     //if (tex->emissive_factor[0] != 0.0 || tex->emissive_factor[1] != 0.0 || tex->emissive_factor[2] != 0.0)
     //    stdPlatform_Printf("%f %f %f\n", tex->emissive_factor[0], tex->emissive_factor[1], tex->emissive_factor[2]);
-    float emissive_mult = (jkPlayer_enableBloom ? 1.0 : 5.0);
+    // Added: Preserve fullbright emissive intensity in offscreen sub-canvas
+    // previews regardless of the bloom setting.
+    float emissive_mult =
+        (jkPlayer_enableBloom && !std3D_pOffscreenCanvas)
+        ? 1.0f
+        : 5.0f;
     glUniform3f(uniform_emissiveFactor, tex->emissive_factor[0] * emissive_mult, tex->emissive_factor[1] * emissive_mult, tex->emissive_factor[2] * emissive_mult);
     glUniform4f(uniform_albedoFactor, tex->albedo_factor[0], tex->albedo_factor[1], tex->albedo_factor[2], tex->albedo_factor[3]);
     if (tex->displacement_factor) {
@@ -3093,12 +2972,14 @@ void std3D_DrawRenderList()
 
     float maxX, maxY, scaleX, scaleY, width, height;
 
-    float internalWidth = Video_menuBuffer.format.width;
-    float internalHeight = Video_menuBuffer.format.height;
+    int surfW = 640, surfH = 480;
+    Video_GetActiveCanvasSurfaceSize(&surfW, &surfH);
+    float internalWidth = (float)surfW;
+    float internalHeight = (float)surfH;
 
-    if (jkGuiBuildMulti_bRendering) {
-        internalWidth = 640.0;
-        internalHeight = 480.0;
+    if (std3D_pOffscreenCanvas) {
+        internalWidth = (float)std3D_offscreenCanvasW;
+        internalHeight = (float)std3D_offscreenCanvasH;
     }
 
     maxX = 1.0;
@@ -3108,53 +2989,15 @@ void std3D_DrawRenderList()
     width = std3D_pFb->w;
     height = std3D_pFb->h;
 
-    if (jkGuiBuildMulti_bRendering) {
-        width = 640;
-        height = 480;
-    }
-
-    // JKDF2's vertical FOV is fixed with their projection, for whatever reason. 
-    // This ends up resulting in the view looking squished vertically at wide/ultrawide aspect ratios.
-    // To compensate, we zoom the y axis here.
-    // I also went ahead and fixed vertical displays in the same way because it seems to look better.
-    float zoom_yaspect = 1.0;//(width/height);
-    float zoom_xaspect = 1.0;//(height/width);
-
-    if (height > width)
-    {
-        zoom_yaspect = 1.0;
-    }
-
-    if (width > height)
-    {
-        zoom_xaspect = 1.0;
-    }
-
-    // We no longer need all the weird squishing
-    if (!jkGuiBuildMulti_bRendering) {
-        zoom_yaspect = 1.0;
-        zoom_xaspect = 1.0;
-    }
+    float zoom_yaspect = 1.0;
+    float zoom_xaspect = 1.0;
     
     float shift_add_x = 0;
     float shift_add_y = 0;
 
-    if (jkGuiBuildMulti_bRendering) {
-        float menu_w, menu_h, menu_x;
-        menu_w = (double)std3D_pFb->w;
-        menu_h = (double)std3D_pFb->h;
-
-        // Keep 4:3 aspect
-        menu_x = (menu_w - (menu_h * (640.0 / 480.0))) / 2.0;
-
-        width = std3D_pFb->w;
-        height = std3D_pFb->h;
-
-        zoom_xaspect = (height/width);
-
-        shift_add_x = (((1.0 - ((menu_x * zoom_xaspect) / std3D_pFb->w)) + 0.15) * zoom_xaspect);
-        shift_add_y = -0.5;
-        zoom_yaspect = 1.0;
+    if (std3D_pOffscreenCanvas) {
+        shift_add_x = -(float)(std3D_pOffscreenCanvas->xStart * scaleX * zoom_xaspect);
+        shift_add_y = (float)(std3D_pOffscreenCanvas->yStart * scaleY * zoom_yaspect);
     }
 
     glBindBuffer(GL_ARRAY_BUFFER, world_vbo_all);
@@ -3220,7 +3063,7 @@ void std3D_DrawRenderList()
     glUniform3f(uniform_add, (float)rdroid_curColorEffects.add.x / 255.0f, (float)rdroid_curColorEffects.add.y / 255.0f, (float)rdroid_curColorEffects.add.z / 255.0f);
     glUniform3f(uniform_emissiveFactor, 0.0, 0.0, 0.0);
     glUniform4f(uniform_albedoFactor, 1.0, 1.0, 1.0, 1.0);
-    glUniform1f(uniform_light_mult, jkGuiBuildMulti_bRendering ? 0.85 : (jkPlayer_enableBloom ? 0.9 : 0.85));
+    glUniform1f(uniform_light_mult, std3D_pOffscreenCanvas ? 0.85 : (jkPlayer_enableBloom ? 0.9 : 0.85));
     glUniform1f(uniform_displacement_factor, 1.0);
 
     rdTri* tris = GL_tmpTris;
@@ -3328,7 +3171,8 @@ void std3D_DrawRenderList()
                 glDrawElements(GL_TRIANGLES, num_tris_batch * 3, GL_UNSIGNED_SHORT, (GLvoid*)((intptr_t)&world_data_elements[last_tex_idx * 3] - (intptr_t)&world_data_elements[0]));
             }
 
-            std3D_DoTex(tex, &tris[j], GL_tmpTrisAmt-j);
+            if (j == 0 || tex != last_tex)
+                std3D_DoTex(tex, &tris[j], GL_tmpTrisAmt-j);
             
             int changed_flags = (last_flags ^ tris[j].flags);
 
@@ -3541,6 +3385,9 @@ void std3D_AddRenderListUITris(rdUITri *tris, unsigned int num_tris)
 
 int std3D_ClearZBuffer()
 {
+    // Headless startup does not initialize a framebuffer or retain a GL context.
+    if (Main_bHeadless) return 1;
+
 #ifdef RDRASTER_SW_ZBUFFER
     // the software rasterizer keeps its own depth buffer; clear it on the same hook JK uses
     // (scene start + the POV weapon's clear) so the software path stays in lockstep with the HW one.
@@ -3555,6 +3402,7 @@ int std3D_ClearZBuffer()
 int std3D_AddToTextureCache(tVBuffer *vbuf, rdDDrawSurface *texture, int is_alpha_tex, int no_alpha)
 {
     if (Main_bHeadless) return 1;
+    if (!has_initted) return 0;
     if (!vbuf || !texture) return 1;
     if (texture->texture_loaded) return 1;
 
@@ -3574,22 +3422,28 @@ int std3D_AddToTextureCache(tVBuffer *vbuf, rdDDrawSurface *texture, int is_alph
     }
     //printf("Add to texture cache\n");
 
+    uint8_t* image_8bpp = (uint8_t*)stdDisplay_VBufferGetPixels(vbuf);
+    uint16_t* image_16bpp = (uint16_t*)image_8bpp;
+    if (!image_8bpp)
+        return 1;
     GLuint image_texture;
     glGenTextures(1, &image_texture);
-    uint8_t* image_8bpp = (uint8_t*)vbuf->sdlSurface->pixels;
-    uint16_t* image_16bpp = (uint16_t*)vbuf->sdlSurface->pixels;
     uint8_t* pal = (uint8_t*)vbuf->palette;
     
     uint32_t width, height;
     width = vbuf->format.width;
     height = vbuf->format.height;
+    uint32_t rowPixels = vbuf->format.rowSize / (vbuf->format.format.is16bit ? 2 : 1);
+    if (rowPixels < width)
+        rowPixels = width;
 
     glBindTexture(GL_TEXTURE_2D, image_texture);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)rowPixels);
     //glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     //glPixelStorei(GL_PACK_ALIGNMENT, 1);
 
@@ -3663,9 +3517,9 @@ int std3D_AddToTextureCache(tVBuffer *vbuf, rdDDrawSurface *texture, int is_alph
                     uint8_t val_b5 = (val >> 0) & 0x1F;
 
                     uint8_t val_a8 = val_a1 ? 0xFF : 0x0;
-                    uint8_t val_r8 = ( val_r5 * 527 + 23 ) >> 6;
-                    uint8_t val_g8 = ( val_g5 * 527 + 23 ) >> 6;
-                    uint8_t val_b8 = ( val_b5 * 527 + 23 ) >> 6;
+                    uint8_t val_r8 = val_a8 ? (( val_r5 * 527 + 23 ) >> 6) : 0;
+                    uint8_t val_g8 = val_a8 ? (( val_g5 * 527 + 23 ) >> 6) : 0;
+                    uint8_t val_b8 = val_a8 ? (( val_b5 * 527 + 23 ) >> 6) : 0;
 
                     val_rgba |= (val_a8 << 24);
                     val_rgba |= (val_b8 << 16);
@@ -3723,6 +3577,8 @@ int std3D_AddToTextureCache(tVBuffer *vbuf, rdDDrawSurface *texture, int is_alph
 
         texture->pDataDepthConverted = NULL;
     }
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 
     
     std3D_aLoadedSurfaces[slot] = texture;
@@ -3782,10 +3638,12 @@ int std3D_AddBitmapToTextureCache(stdBitmap *texture, int mipIdx, int is_alpha_t
     }
     //printf("Add to texture cache\n");
     
+    uint8_t* image_8bpp = (uint8_t*)stdDisplay_VBufferGetPixels(vbuf);
+    uint16_t* image_16bpp = (uint16_t*)image_8bpp;
+    if (!image_8bpp)
+        return 1;
     GLuint image_texture;
     glGenTextures(1, &image_texture);
-    uint8_t* image_8bpp = (uint8_t*)vbuf->sdlSurface->pixels;
-    uint16_t* image_16bpp = (uint16_t*)vbuf->sdlSurface->pixels;
     uint8_t* pal = (uint8_t*)vbuf->palette;
     
     uint32_t width, height;
@@ -3871,9 +3729,9 @@ int std3D_AddBitmapToTextureCache(stdBitmap *texture, int mipIdx, int is_alpha_t
                     //
                     if (vbuf->transparent_color && val_r5 == transparent_r5 && val_g6 == transparent_g6 && val_b5 == transparent_b5) {
                         val_a8 = 0;
-                        //val_r8 = 0;
-                        //val_g8 = 0;
-                        //val_b8 = 0;
+                        val_r8 = 0;
+                        val_g8 = 0;
+                        val_b8 = 0;
                     }
 
                     val_rgba |= (val_a8 << 24);
@@ -3896,9 +3754,9 @@ int std3D_AddBitmapToTextureCache(stdBitmap *texture, int mipIdx, int is_alpha_t
                     uint8_t val_b5 = (val >> 0) & 0x1F;
 
                     uint8_t val_a8 = val_a1 ? 0xFF : 0x0;
-                    uint8_t val_r8 = ( val_r5 * 527 + 23 ) >> 6;
-                    uint8_t val_g8 = ( val_g5 * 527 + 23 ) >> 6;
-                    uint8_t val_b8 = ( val_b5 * 527 + 23 ) >> 6;
+                    uint8_t val_r8 = val_a8 ? (( val_r5 * 527 + 23 ) >> 6) : 0;
+                    uint8_t val_g8 = val_a8 ? (( val_g5 * 527 + 23 ) >> 6) : 0;
+                    uint8_t val_b8 = val_a8 ? (( val_b5 * 527 + 23 ) >> 6) : 0;
 
                     uint8_t transparent_a1 = (vbuf->transparent_color >> 15) & 0x1;
                     uint8_t transparent_r5 = (vbuf->transparent_color >> 10) & 0x1F;
@@ -4140,6 +3998,70 @@ void std3D_UpdateSettings()
 }
 
 // Added
+// Probe capture occurs after the final composite/HUD draw and before swap. The
+// scene FBO alone cannot establish bloom or SSAO output.
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+int std3D_RenderProbeCapture(const char* path, int requestedW, int requestedH, int frame)
+{
+#if defined(TARGET_CAN_JKGM) && !defined(TARGET_IOS) && !defined(TARGET_ANDROID) && !defined(ARCH_WASM)
+    SDL_Window* probeWindow = SDL_GL_GetCurrentWindow();
+    if (!Window_bRenderProbe || !probeWindow) return 0;
+    int w = 0, h = 0, windowW = 0, windowH = 0;
+    SDL_GetWindowSizeInPixels(probeWindow, &w, &h);
+    SDL_GetWindowSize(probeWindow, &windowW, &windowH);
+    if (!Window_bRenderProbe || w < 1 || h < 1 || w > 4096 || h > 2160) return 0;
+    char infoPath[800];
+    if (snprintf(infoPath, sizeof(infoPath), "%s.txt", path) >= sizeof(infoPath)) return 0;
+    FILE* info = stdCapture_CreateOutput(infoPath);
+    if (!info) return 0;
+    uint8_t* pixels = malloc((size_t)w * (size_t)h * 3);
+    if (!pixels) { fclose(info); remove(infoPath); return 0; }
+
+    unsigned int priorError, captureError;
+    int readOk = std3D_ReadbackRgb(std3D_windowFbo, w, h, pixels, (size_t)w * (size_t)h * 3, 1,
+        &priorError, &captureError);
+
+    int infoOk = fprintf(info, "capture=post-composite-back-buffer-before-swap\nframe=%d\nrequested_width=%d\nrequested_height=%d\ndrawable_width=%d\ndrawable_height=%d\nwindow_width=%d\nwindow_height=%d\nscene_fbo_width=%d\nscene_fbo_height=%d\nscene_fbo_extra=%d\nbloom=%d\nssao=%d\nssaa=%.9g\ntexture_filter=%d\ngamma=%.9g\nwindow_flags=%llu\ngl_vendor=%s\ngl_renderer=%s\ngl_version=%s\nprior_gl_error=%u\ncapture_gl_error=%u\n",
+        frame, requestedW, requestedH, w, h, windowW, windowH,
+        std3D_pFb ? std3D_pFb->w : 0, std3D_pFb ? std3D_pFb->h : 0,
+        std3D_pFb ? std3D_pFb->enable_extra : 0, jkPlayer_enableBloom, jkPlayer_enableSSAO,
+        (double)jkPlayer_ssaaMultiple, jkPlayer_enableTextureFilter, (double)jkPlayer_gamma,
+        (unsigned long long)SDL_GetWindowFlags(probeWindow),
+        (const char*)glGetString(GL_VENDOR), (const char*)glGetString(GL_RENDERER),
+        (const char*)glGetString(GL_VERSION), (unsigned)priorError, (unsigned)captureError) >= 0;
+    if (fprintf(info, "draw_bloom=%d\ndraw_ssao=%d\nsoftware_renderer=%d\n", std3D_probeDrawBloom, std3D_probeDrawSSAO,
+#ifdef RDRASTER_SOFTWARE_RENDERER
+        rdroid_bSoftwareRenderer
+#else
+        0
+#endif
+    ) < 0) infoOk = 0;
+    infoOk = RenderProbe_CloseOutput(info, infoOk);
+    if (!infoOk || !readOk) {
+        free(pixels);
+        remove(infoPath);
+        return 0;
+    }
+    FILE* image = stdCapture_CreateOutput(path);
+    int ok = image && RenderProbe_WritePng(image, w, h, pixels);
+    free(pixels);
+    if (!ok) {
+        if (image) remove(path);
+        remove(infoPath);
+        return 0;
+    }
+    printf("RENDERPROBE_CAPTURE frame=%d drawable=%dx%d scene_fbo=%dx%d bloom=%d ssao=%d ssaa=%.9g file=%s\n", frame, w, h,
+        std3D_pFb ? std3D_pFb->w : 0, std3D_pFb ? std3D_pFb->h : 0,
+        jkPlayer_enableBloom, jkPlayer_enableSSAO, (double)jkPlayer_ssaaMultiple, path);
+    fflush(stdout);
+    return ok;
+#else
+    return 0;
+#endif
+}
+
+#endif
+
 #ifdef TARGET_CAN_JKGM
 // Added: PNG encoding takes ~90 ms at 1440p and froze the game, so it runs on a thread
 typedef struct std3D_ScreenshotJob
@@ -4164,17 +4086,17 @@ static int std3D_ScreenshotThread(void* pArg)
 void std3D_Screenshot(const char* pFpath)
 {
 #ifdef TARGET_CAN_JKGM
-    int w = Window_xSize, h = Window_ySize;
-    if (w <= 0 || h <= 0) return;
+    int w = 0, h = 0;
+    stdDisplay_GetPresentSize(&w, &h);
+    size_t bytes;
+    if (!std3D_ReadbackSize(w, h, &bytes)) return;
 
     std3D_ScreenshotJob* pJob = (std3D_ScreenshotJob*)malloc(sizeof(std3D_ScreenshotJob));
-    uint8_t* data = (uint8_t*)malloc(w * h * 3 * sizeof(uint8_t));
+    uint8_t* data = (uint8_t*)malloc(bytes);
     if (!pJob || !data) { free(pJob); free(data); return; }
-    glBindFramebuffer(GL_FRAMEBUFFER, std3D_windowFbo);
-    if (!std3D_windowFbo) glReadBuffer(GL_BACK);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1); // Fixed: rows are tight, widths like 1366 overflowed
-    glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, data);
-    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    if (!std3D_ReadbackRgb(std3D_windowFbo, w, h, data, bytes, 0, NULL, NULL)) {
+        free(pJob); free(data); return;
+    }
 
     stdString_SafeStrCopy(pJob->aPath, pFpath, sizeof(pJob->aPath));
     pJob->w = w;
@@ -4188,19 +4110,44 @@ void std3D_Screenshot(const char* pFpath)
 #endif
 }
 
+// Render-thread capture of the composed back buffer before presentation. PPM
+// writing has a checked, exclusive-file contract unlike the legacy PNG helper.
+#ifdef OPENJKDF2_ENABLE_CAPTURE
+int std3D_CaptureInspectionFrame(void)
+{
+    extern SDL_Window* displayWindow;
+    if (!stdCapture_IsActive() || !displayWindow || !std3D_pFb) return 0;
+    int w = 0, h = 0;
+    stdDisplay_GetPresentSize(&w, &h);
+    if (w != stdCapture_request.width || h != stdCapture_request.height) return 0;
+    size_t bytes;
+    if (!std3D_ReadbackSize(w, h, &bytes)) return 0;
+    uint8_t* data = (uint8_t*)malloc(bytes);
+    if (!data) return 0;
+    int ok = std3D_ReadbackRgb(std3D_windowFbo, w, h, data, bytes, 1, NULL, NULL);
+    if (ok) ok = stdCapture_WriteRgb(data, w, h);
+    free(data);
+    return ok;
+}
+
+#endif
+
 #ifdef RDRASTER_SOFTWARE_RENDERER
 // Capture the presented WINDOW framebuffer (what the user actually sees, including the software
-// world present + HUD overlay), unlike std3D_Screenshot which reads the pre-composite scene FBO.
+// world present + HUD overlay). The ordinary screenshot also reads the finished window.
 // Used for headless verification of the software-renderer full-window present.
 void std3D_ScreenshotWindow(const char* pFpath)
 {
 #ifdef TARGET_CAN_JKGM
-    int w = Window_xSize, h = Window_ySize;
-    if (w <= 0 || h <= 0) return;
-    uint8_t* data = (uint8_t*)malloc(w * h * 3 * sizeof(uint8_t));
-    glBindFramebuffer(GL_FRAMEBUFFER, std3D_windowFbo);
-    glReadBuffer(GL_BACK);
-    glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, data);
+    int w = 0, h = 0;
+    stdDisplay_GetPresentSize(&w, &h);
+    size_t bytes;
+    if (!std3D_ReadbackSize(w, h, &bytes)) return;
+    uint8_t* data = (uint8_t*)malloc(bytes);
+    if (!data) return;
+    if (!std3D_ReadbackRgb(std3D_windowFbo, w, h, data, bytes, 0, NULL, NULL)) {
+        free(data); return;
+    }
     // jkgm_write_png already emits rows bottom-to-top, matching glReadPixels' bottom-left origin, so
     // pass the raw buffer (no manual flip) — exactly like std3D_Screenshot.
     jkgm_write_png(pFpath, w, h, data);
@@ -4226,6 +4173,30 @@ int std3D_HasAlphaFlatStippled()
 
 void std3D_PurgeBitmapRefs(stdBitmap *pBitmap)
 {
+    if (!pBitmap)
+        return;
+
+#ifdef STD3D_SUPPORTS_HD_ASSETS
+    if (pBitmap->pngTexId)
+    {
+        if (has_initted && !Main_bHeadless)
+        {
+            GLuint tex = (GLuint)pBitmap->pngTexId;
+            glDeleteTextures(1, &tex);
+        }
+        pBitmap->pngTexId = 0;
+    }
+    for (size_t i = 0; i < std3D_numPngBitmaps; i++)
+    {
+        if (std3D_aPngBitmaps[i] == pBitmap)
+        {
+            std3D_aPngBitmaps[i] = std3D_aPngBitmaps[--std3D_numPngBitmaps];
+            std3D_aPngBitmaps[std3D_numPngBitmaps] = NULL;
+            break;
+        }
+    }
+#endif
+
     for (int i = 0; i < STD3D_MAX_TEXTURES; i++)
     {
         int texId = std3D_aUITextures[i];
