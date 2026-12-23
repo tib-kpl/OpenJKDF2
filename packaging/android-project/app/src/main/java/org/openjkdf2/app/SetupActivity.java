@@ -2,6 +2,7 @@ package org.openjkdf2.app;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Intent;
@@ -12,11 +13,13 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
+import android.os.StatFs;
 import android.text.TextUtils;
 import android.widget.EditText;
 import android.widget.Toast;
 
 import java.io.File;
+import java.util.ArrayList;
 
 /**
     Launcher entry of each APK (runs in its own process, see AndroidManifest.xml).
@@ -114,9 +117,55 @@ public class SetupActivity extends Activity {
             };
             input[0] = mMenu.input(start, submit);
             mMenu.button(getString(R.string.setup_browse), this::openFolderPicker);
+            mMenu.button(getString(R.string.setup_app_folder), () -> chooseAppFolder(input[0]));
             mMenu.primaryButton(getString(android.R.string.ok), submit);
         });
         mMenu.show(0);
+    }
+
+    /**
+        The app's own Android/data/<pkg>/files folder on the internal storage or on
+        an SD card / USB volume (index 0 of getExternalFilesDirs is the internal one).
+        The game folder is <that folder>/jk1 (or mots), as the native default.
+    */
+    private void chooseAppFolder(EditText input) {
+        File[] dirs = getExternalFilesDirs(null);
+        final ArrayList<File> vols = new ArrayList<>();
+        ArrayList<String> labels = new ArrayList<>();
+        for (int i = 0; i < dirs.length; i++) {
+            File d = dirs[i];
+            if (d == null || (i > 0 && !Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(d)))) {
+                continue;
+            }
+            long free = 0;
+            try {
+                d.mkdirs();
+                free = new StatFs(d.getPath()).getAvailableBytes();
+            } catch (Exception ignored) {
+            }
+            vols.add(d);
+            labels.add(getString(i == 0 ? R.string.storage_internal : R.string.storage_sd)
+                       + (i > 1 ? " " + i : "") + "  ("
+                       + getString(R.string.storage_free, free / 1073741824.0) + ")");
+        }
+        new AlertDialog.Builder(this)
+            .setTitle(R.string.setup_app_folder_title)
+            .setItems(labels.toArray(new String[0]), (dlg, which) -> {
+                File game = new File(vols.get(which), mMots ? "mots" : "jk1");
+                game.mkdirs();
+                String path = game.getPath();
+                if (GameFolders.isGameDir(game, mMots)) {
+                    GameFolders.setPicked(this, mMots, path);
+                    mQuitOnDismiss = false;
+                    mMenu.dismiss();
+                    startGame();
+                } else {
+                    input.setText(path);
+                    Toast.makeText(this, getString(R.string.setup_app_folder_copy, path), Toast.LENGTH_LONG).show();
+                }
+            })
+            .setNegativeButton(android.R.string.cancel, null)
+            .show();
     }
 
     private void showNotGameDir(String path) {

@@ -9,6 +9,12 @@
     <string name="setup_message_mots">Fichiers de Mysteries of the Sith introuvables. Indiquez le chemin du dossier qui les contient (Episode, Resource…).</string>
     <string name="setup_missing_files">Manquant : %1$s</string>
     <string name="setup_browse">Parcourir…</string>
+    <string name="setup_app_folder">Dossier de l'appli (interne / carte SD)…</string>
+    <string name="setup_app_folder_title">Installer les fichiers du jeu dans</string>
+    <string name="setup_app_folder_copy">Copiez les fichiers du jeu dans %1$s, puis appuyez sur OK.</string>
+    <string name="storage_internal">Mémoire interne</string>
+    <string name="storage_sd">Carte SD / USB</string>
+    <string name="storage_free">%1$.1f Go libres</string>
     <string name="setup_folder_invalid">Le dossier enregistré ne contient plus les fichiers du jeu : %1$s</string>
 
     <!-- Overlay Settings Menu -->

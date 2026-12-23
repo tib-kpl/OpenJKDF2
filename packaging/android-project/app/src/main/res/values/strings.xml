@@ -10,6 +10,12 @@
     <string name="setup_message_mots">Mysteries of the Sith files not found. Enter the path of the folder that contains them (Episode, Resource…).</string>
     <string name="setup_missing_files">Missing: %1$s</string>
     <string name="setup_browse">Browse…</string>
+    <string name="setup_app_folder">App folder (internal / SD card)…</string>
+    <string name="setup_app_folder_title">Install game files in</string>
+    <string name="setup_app_folder_copy">Copy the game files into %1$s, then press OK.</string>
+    <string name="storage_internal">Internal storage</string>
+    <string name="storage_sd">SD card / USB</string>
+    <string name="storage_free">%1$.1f GB free</string>
     <string name="setup_folder_invalid">The saved folder no longer contains the game files: %1$s</string>
 
     <!-- Overlay Settings Menu -->
